@@ -34,6 +34,7 @@ Contains command line interface for hashio.
 """
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -47,6 +48,22 @@ from hashio.api import Hashio, common_root
 from hashio.cache import SQLiteUnavailableError, require_sqlite_support
 from hashio.encoder import get_encoder_class
 from hashio.inputs import resolve_selection
+
+QUERY_FIELDS = (
+    "fileid",
+    "path",
+    "mtime",
+    "algo",
+    "hash",
+    "size",
+    "inode",
+    "updated_at",
+)
+
+
+def emit(kind: str, **data):
+    """Print one JSON line for ``--json`` output."""
+    print(json.dumps({"kind": kind, **data}))
 
 
 def format_result(row):
@@ -147,6 +164,11 @@ def parse_args(argv=None):
         action="count",
         default=0,
         help="output verbosity: -v shows new hashes, -vv shows cached too",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print JSON lines instead of text (one object per line)",
     )
     parser.add_argument(
         "--version",
@@ -261,7 +283,10 @@ def main(argv=None):
     # validate and update the cache
     if args.update_cache:
         hio.update_cache()
-        print("Cache DB updated.")
+        if args.json:
+            emit("updated", db=os.path.abspath(hio.db))
+        else:
+            print("Cache DB updated.")
         return 0
 
     # merge another cache into the current one
@@ -269,15 +294,21 @@ def main(argv=None):
         try:
             hio.merge(args.merge)
         except FileNotFoundError as e:
-            print(e)
+            print(e, file=sys.stderr)
             return 2
-        print(f"Merged into {os.path.abspath(hio.db)}")
+        if args.json:
+            emit("merged", db=os.path.abspath(hio.db), source=args.merge)
+        else:
+            print(f"Merged into {os.path.abspath(hio.db)}")
         return 0
 
     # query cache or list all entries
     elif args.query:
         results = list(hio.query(args.query, args.since))
-        if results:
+        if args.json:
+            for row in results:
+                emit("entry", **dict(zip(QUERY_FIELDS, row)))
+        elif results:
             print(f"{'timestamp':<20} {'inode':<10} {'hash':<35} path")
             for row in results:
                 print(format_result(row))
@@ -288,7 +319,10 @@ def main(argv=None):
     # list all snapshots
     elif args.list_snapshots:
         snapshots = list(hio.list_snapshots())
-        if snapshots:
+        if args.json:
+            for snap in snapshots:
+                emit("snapshot", **snap)
+        elif snapshots:
             for snap in snapshots:
                 ts = datetime.fromtimestamp(snap["created_at"]).isoformat()
                 print(f"{snap['name']}  {snap['path']} - created at {ts}")
@@ -300,27 +334,34 @@ def main(argv=None):
     elif args.diff:
         symbols = {"added": "+", "removed": "-", "changed": "~"}
         for change, path in hio.diff(*args.diff):
-            print(f"{symbols[change]} {path}")
+            if args.json:
+                emit(change, path=path)
+            else:
+                print(f"{symbols[change]} {path}")
         return 0
 
     # hash verification
+    # exit codes: 0 all match, 1 mismatches found, 2 usage or input error
     if args.verify is not None:
-        if len(args.verify) == 0:
-            if not os.path.exists(config.CACHE_FILENAME):
-                print(f"file not found: {config.CACHE_FILENAME}")
-                return 0
-            for algo, value, miss in hio.verify(config.CACHE_FILENAME):
-                print("{0} {1}".format(algo, miss))
-        elif len(args.verify) == 1:
-            for algo, value, miss in hio.verify(args.verify[0]):
-                print("{0} {1}".format(algo, miss))
-        elif len(args.verify) == 2:
-            for algo, value, miss in hio.verify(*args.verify):
-                print("{0} {1}".format(value, miss))
-        else:
-            print("incorrect number of arguments for --verify")
+        manifests = args.verify or [config.CACHE_FILENAME]
+        if len(manifests) > 2:
+            print("incorrect number of arguments for --verify", file=sys.stderr)
             return 2
-        return 0
+        for manifest in manifests:
+            if not os.path.exists(manifest):
+                print(f"file not found: {manifest}", file=sys.stderr)
+                return 2
+        mismatches = 0
+        for algo, value, miss in hio.verify(*manifests):
+            mismatches += 1
+            if args.json:
+                emit("mismatch", algo=algo, value=value, path=miss)
+            else:
+                # two manifests: show the differing value, else the algorithm
+                print("{0} {1}".format(value if len(manifests) == 2 else algo, miss))
+        if args.json:
+            emit("summary", mismatches=mismatches)
+        return 1 if mismatches else 0
 
     # resolved here too, to decide what to print
     try:
@@ -332,7 +373,7 @@ def main(argv=None):
 
     # validate algorithm
     if not get_encoder_class(args.algo):
-        print(f"Unsupported algorithm: {args.algo}")
+        print(f"Unsupported algorithm: {args.algo}", file=sys.stderr)
         return 2
 
     if selection.sequences and args.algo == "null":
@@ -350,7 +391,12 @@ def main(argv=None):
     explicit = {os.path.normcase(p) for p in selection.files}
 
     pbar = None
-    if not verbose and not selection.sequences and sys.stdout.isatty():
+    if (
+        not verbose
+        and not selection.sequences
+        and not args.json
+        and sys.stdout.isatty()
+    ):
         pbar = tqdm(
             desc=common_root(paths),
             unit="B",
@@ -381,12 +427,15 @@ def main(argv=None):
                 or (verbose == 1 and not result.cached)
                 or os.path.normcase(result.path) in explicit
             ):
-                extra = "(cached)" if result.cached else ""
-                print(f"{result.value}  {result.display} {extra}".rstrip())
+                if args.json:
+                    emit(**result._asdict())
+                else:
+                    extra = "(cached)" if result.cached else ""
+                    print(f"{result.value}  {result.display} {extra}".rstrip())
 
     except KeyboardInterrupt:
         results.close()
-        print("stopping...")
+        print("stopping...", file=sys.stderr)
         return 130
 
     except ValueError as e:
@@ -399,11 +448,11 @@ def main(argv=None):
         if (
             not selection.sequences
             and len(paths) > 1
-            and not (args.verbose or args.summarize)
+            and not (args.verbose or args.summarize or args.json)
         ):
             print("")
 
-        if args.summarize:
+        if args.summarize and not args.json:
             print(f"total files: {total_files}")
             print(f"total bytes: {utils.format_bytes(total_bytes)}")
             print(f"total time:  {total_time:.2f} seconds")
@@ -423,7 +472,17 @@ def main(argv=None):
         return 2
 
     for result in aggregates:
-        print("{}  {}".format(result.value, result.path))
+        if args.json:
+            emit(**result._asdict())
+        else:
+            print("{}  {}".format(result.value, result.path))
+    if args.json:
+        emit(
+            "summary",
+            files=total_files,
+            bytes=total_bytes,
+            seconds=round(total_time, 3),
+        )
 
     return 0
 
