@@ -50,6 +50,16 @@ hashio 'frames/shot.%08d.png' -v
 hashio 'frames/shot.%08d.png 1001-1010' -o hashes.json --start frames
 ```
 
+For scripts and agents, `--json` prints one JSON object per line, each with a
+`kind` (`file`, `sequence`, `mismatch`, `summary`, ...). Hashing prints a final
+`summary` line; add `-v`/`-vv` for per-file lines. `--verify` exits with 0 when
+everything matches, 1 on mismatches and 2 on usage or input errors:
+
+```bash
+hashio <PATH> --json
+hashio --verify hash.json --json
+```
+
 You can also run it directly with `uvx`:
 
 ```bash
