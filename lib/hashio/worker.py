@@ -203,6 +203,8 @@ class HashWorker:
         self.start = start or os.getcwd()
         self.exporter = get_exporter(outfile)
         self.queue = Queue()  # task queue
+        # Workers must not time out before run() submits the initial scan.
+        self.started = Event()
         # created before the pool so worker processes share it
         self.done = Event()
         self.pool = Pool(self.procs, HashWorker.main, (self,))
@@ -517,6 +519,7 @@ class HashWorker:
         """Runs the worker."""
         self.start_time = time.time()
         self.add_to_queue({"task": "search_paths", "paths": self.paths})
+        self.started.set()
 
         try:
             self.pool.close()
@@ -562,6 +565,7 @@ class HashWorker:
     @staticmethod
     def main(worker):
         """Worker function that walks folders and adds data to the queue."""
+        worker.started.wait()
         while True:
             try:
                 if worker.done.is_set():
@@ -583,6 +587,10 @@ class HashWorker:
                 elif task == "merge":
                     worker.merge()
             except queue.Empty:
+                if worker.done.is_set():
+                    # cancelled: an exited worker may hold the queue's write
+                    # lock, so joining the feeder thread could block forever
+                    worker.queue.cancel_join_thread()
                 break
             except (KeyboardInterrupt, EOFError):
                 # don't block process exit flushing tasks nobody will read
