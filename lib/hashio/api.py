@@ -12,11 +12,9 @@ MAX_PROCS, ...) read by :mod:`hashio.config`. Call ``hash`` under
 ``if __name__ == "__main__":`` in scripts: it starts worker processes.
 """
 
-import asyncio
 import functools
 import multiprocessing
 import os
-import queue
 import threading
 from dataclasses import dataclass
 from typing import Iterator, NamedTuple, Optional
@@ -38,6 +36,8 @@ def _async(method):
 
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
+        import asyncio  # deferred: the CLI never needs it
+
         call = functools.partial(method, self, *args, **kwargs)
         return await asyncio.get_running_loop().run_in_executor(None, call)
 
@@ -49,6 +49,8 @@ def _async_gen(method):
 
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
+        import asyncio  # deferred: the CLI never needs it
+
         run = asyncio.get_running_loop().run_in_executor
         it = await run(None, functools.partial(method, self, *args, **kwargs))
         done = object()
@@ -80,6 +82,8 @@ def _async_list(method):
 
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
+        import asyncio  # deferred: the CLI never needs it
+
         call = functools.partial(method, self, *args, **kwargs)
         run = asyncio.get_running_loop().run_in_executor
         for item in await run(None, lambda: list(call())):
@@ -205,31 +209,28 @@ class Hashio:
                 worker.run()
             except BaseException as error:  # re-raised in the caller's thread
                 failure.append(error)
+            finally:
+                results.put(None)  # every worker has exited: no more results
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
+        batch = ()
         try:
-            # is_alive() first: once the pool has exited, every result is queued
-            while thread.is_alive() or not results.empty():
-                try:
-                    batch = results.get(timeout=0.1)
-                except queue.Empty:
-                    continue
+            while batch is not None:
                 for result in batch:
                     if result.kind == "file" and result.path in frames:
                         frame_hashes[result.path] = result
                     yield result
+                batch = results.get()
         finally:
-            if thread.is_alive():  # consumer stopped early or was interrupted
+            if batch is not None:  # consumer stopped early or was interrupted
                 # graceful cancel: worker.stop() kills processes that may hold
                 # the shared lock; keep draining so none block on exit
                 worker.done.set()
-                while thread.is_alive():
-                    try:
-                        results.get(timeout=0.1)
-                    except queue.Empty:
-                        pass
+                while results.get() is not None:
+                    pass
             thread.join()
+            results.close()  # ends this process's feeder thread for the queue
         if failure:
             raise failure[0]
 
