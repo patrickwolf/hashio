@@ -15,9 +15,10 @@ h = Hashio(use_cache=True, procs=8)   # or set later: h.algo = "sha256"
 for result in h.hash("shots/", "frames/shot.%04d.exr 1001-1100"):
     print(result.value, result.display, result.cached)
 # one Result per file as it finishes, then one per sequence with
-# kind="sequence" holding the aggregate checksum
+# kind="sequence" holding the aggregate checksum; a file that could not be
+# hashed comes back with kind="error" and the reason in result.error
 
-for algo, value, path in h.verify("hash.json"): ...    # --verify
+for algo, value, path in h.verify("hash.json"): ...    # --verify; value is None if missing
 for row in h.query("/shots/*"): ...                    # -q
 for change, path in h.diff("snap1", "snap2"): ...      # --diff
 for snap in h.list_snapshots(): ...                    # --list-snapshots
@@ -46,8 +47,12 @@ async for result in h.hash_async("shots/"):
 | `force` | `-f` | False |
 | `uncompress` | `--uncompress` | False |
 
-Breaking out of a `hash()` loop cancels the scan cleanly. Put code that calls
-`hash()` under `if __name__ == "__main__":` in scripts.
+Breaking out of a `hash()` loop, or cancelling a task iterating `hash_async()`,
+cancels the scan cleanly. Bad inputs raise `ValueError` when `hash()` is called.
+Manifest paths are written relative to `start` (default: the current folder) and
+verified against `start` (default: the manifest's folder), so set `start` when
+the two differ. Put code that calls `hash()` under `if __name__ == "__main__":`
+in scripts.
 
 ## Generate a Manifest
 

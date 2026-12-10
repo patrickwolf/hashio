@@ -72,7 +72,8 @@ class Result(NamedTuple):
     size: int
     cached: bool
     display: str  # path in the form it was given on input
-    kind: str = "file"
+    kind: str = "file"  # "file", "sequence", or "error" (value is empty)
+    error: str = ""  # why the file could not be hashed
 
 
 def get_encoder(algo: str):
@@ -567,6 +568,7 @@ class HashWorker:
         """Worker function that walks folders and adds data to the queue."""
         worker.started.wait()
         while True:
+            data = None
             try:
                 if worker.done.is_set():
                     # cancelled: exit without waiting to flush queued tasks
@@ -598,6 +600,24 @@ class HashWorker:
                 break  # clean exit
             except Exception as err:
                 logger.error(err)
+                if (
+                    worker.result_queue is not None
+                    and isinstance(data, dict)
+                    and data.get("task") == "hash"
+                ):
+                    path = data["path"]
+                    worker.result_queue.put(
+                        Result(
+                            os.path.abspath(path),
+                            "",
+                            worker.algo,
+                            0,
+                            False,
+                            worker.console_path(path),
+                            "error",
+                            str(err),
+                        )
+                    )
 
 
 def run_profiled(path: str):

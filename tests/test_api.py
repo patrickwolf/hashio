@@ -1,11 +1,14 @@
 """Tests for the Hashio Python API."""
 
 import asyncio
+import os
+import threading
 from pathlib import Path
 
 import pytest
 
 import hashio
+from hashio import api
 from hashio.encoder import XXH64Encoder, checksum_file, composite_hash
 
 
@@ -69,18 +72,85 @@ def test_cache_and_snapshot(tree: Path, hio: hashio.Hashio) -> None:
 
 def test_verify_manifest(tree: Path, hio: hashio.Hashio) -> None:
     hio.outfile = str(tree / "hash.json")
-    list(hio.hash(tree / "sub"))
+    hio.start = str(tree)
+    list(hio.hash(tree))
     assert list(hio.verify(hio.outfile)) == []
+
+    (tree / "a.txt").write_bytes(b"changed")
+    (tree / "sub" / "b.txt").unlink()
+    assert {(value, path) for _, value, path in hio.verify(hio.outfile)} == {
+        (xxh(tree / "a.txt"), str(tree / "a.txt")),
+        (None, str(tree / "sub" / "b.txt")),
+    }
 
 
 def test_early_break_and_errors(tree: Path, hio: hashio.Hashio) -> None:
     for _ in hio.hash(tree):
         break  # must stop the pool without hanging
     with pytest.raises(ValueError):
-        list(hio.hash(tree / "missing"))
+        hio.hash(tree / "missing")  # raises when called, not on first next()
     hio.algo = "nope"
     with pytest.raises(ValueError):
-        list(hio.hash(tree))
+        hio.hash(tree)
+
+
+def test_repeated_early_break_does_not_hang(tmp_path: Path, hio) -> None:
+    for i in range(300):
+        (tmp_path / ("f%03d" % i)).write_bytes(b"x" * 4096)
+
+    def cancel_many():
+        for stop_at in range(15):
+            for n, _ in enumerate(hio.hash(tmp_path)):
+                if n == stop_at % 5:
+                    break
+
+    thread = threading.Thread(target=cancel_many, daemon=True)
+    thread.start()
+    thread.join(120)
+    assert not thread.is_alive(), "cancelled scan left a worker hanging"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
+def test_unhashable_file_yields_error(tree: Path, hio: hashio.Hashio) -> None:
+    (tree / "broken").symlink_to(tree / "nowhere")
+    results = {r.path: r for r in hio.hash(tree)}
+    bad = results[str(tree / "broken")]
+    assert (bad.kind, bad.value) == ("error", "") and bad.error
+    assert sum(r.kind == "file" for r in results.values()) == 5
+
+
+def test_async_cancel() -> None:
+    """Cancelling while a step is still running in its thread closes cleanly."""
+    release, closed = threading.Event(), threading.Event()
+
+    class Slow:
+        def steps(self):
+            try:
+                yield 1
+                release.wait(10)  # still running when the task is cancelled
+                yield 2
+            finally:
+                closed.set()
+
+        steps_async = api._async_gen(steps)
+
+    async def run():
+        first = asyncio.Event()
+
+        async def consume():
+            async for _ in Slow().steps_async():
+                first.set()
+
+        task = asyncio.ensure_future(consume())
+        await first.wait()
+        await asyncio.sleep(0.05)  # let the second step start
+        task.cancel()
+        threading.Timer(0.1, release.set).start()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert closed.is_set()
 
 
 def test_async(tree: Path, hio: hashio.Hashio) -> None:

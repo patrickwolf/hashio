@@ -49,17 +49,24 @@ def _async_gen(method):
 
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
-        loop = asyncio.get_running_loop()
-        it = method(self, *args, **kwargs)
+        run = asyncio.get_running_loop().run_in_executor
+        it = await run(None, functools.partial(method, self, *args, **kwargs))
         done = object()
+        step = None
         try:
             while True:
-                item = await loop.run_in_executor(None, next, it, done)
+                step = run(None, next, it, done)
+                # shielded so a cancel leaves the step itself running
+                item = await asyncio.shield(step)
                 if item is done:
                     return
                 yield item
         finally:
-            await loop.run_in_executor(None, it.close)
+            if step is not None and not step.done():
+                # cancelled mid-step: the generator is still running in its
+                # thread and cannot be closed until that step returns
+                await asyncio.wait([step])
+            await run(None, it.close)
 
     return wrapper
 
@@ -99,10 +106,13 @@ class Hashio:
 
         Yields one ``Result`` per file as it finishes, then one result with
         ``kind="sequence"`` per sequence holding its aggregate checksum.
+        A file that could not be hashed yields a result with ``kind="error"``,
+        an empty ``value`` and the reason in ``error``.
         Writes ``outfile``, the cache and ``snapshot`` when those are set.
 
-        :raises ValueError: on missing inputs, an unknown algorithm, or a
-            sequence whose frames could not all be hashed
+        :raises ValueError: when called, on missing inputs or an unknown
+            algorithm; while iterating, on a sequence whose frames could not
+            all be hashed
         """
         if not get_encoder_class(self.algo):
             raise ValueError(f"Unsupported algorithm: {self.algo}")
@@ -111,6 +121,10 @@ class Hashio:
             raise ValueError(
                 "Sequence aggregates require a checksum algorithm, not null"
             )
+        return self._hash(selection)
+
+    def _hash(self, selection) -> Iterator[Result]:
+        """Run the scan for ``hash``, which validates before returning this."""
         frames = {f for group in selection.sequences.values() for f in group}
         frame_hashes = {}
 
@@ -139,7 +153,7 @@ class Hashio:
                     result = results.get(timeout=0.1)
                 except queue.Empty:
                     continue
-                if result.path in frames:
+                if result.kind == "file" and result.path in frames:
                     frame_hashes[result.path] = result
                 yield result
         finally:
@@ -175,11 +189,16 @@ class Hashio:
     def verify(self, manifest: str, other: Optional[str] = None) -> Iterator[Tuple]:
         """Check a manifest against disk, or two manifests (``--verify``).
 
-        :yields: ``(algo, value, path)`` for each mismatch
+        Manifest paths are resolved against ``start``, or the manifest's
+        folder when ``start`` is unset; ``hash`` writes them relative to
+        ``start`` or the current folder, so set ``start`` for both.
+
+        :yields: ``(algo, value, path)`` for each mismatch; ``value`` is
+            ``None`` when the file is missing
         """
         if other is None:
             yield from verify_checksums(
-                manifest, start=self.start, uncompress=self.uncompress
+                manifest, start=self.start, uncompress=self.uncompress, missing=True
             )
         else:
             yield from verify_caches(manifest, other)
