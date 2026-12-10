@@ -26,6 +26,13 @@ h.merge("other.sql")                                   # --merge
 h.update_cache()                                       # --update-cache
 ```
 
+Everything yielded is a named tuple, so it unpacks as above and also reads by
+name or converts with `._asdict()`: `Result` (`path`, `value`, `algo`, `size`,
+`cached`, `display`, `kind`, `error`), `Mismatch` (`algo`, `value`, `path`),
+`CacheRow` (`id`, `path`, `mtime`, `algo`, `value`, `size`, `inode`,
+`updated_at`), `Change` (`change`, `path`) and `Snapshot` (`id`, `name`,
+`path`, `created_at`).
+
 Each method has an async twin: `hash_async`, `verify_async`, `query_async`,
 `diff_async`, `list_snapshots_async` (async generators) and `merge_async`,
 `update_cache_async` (coroutines):

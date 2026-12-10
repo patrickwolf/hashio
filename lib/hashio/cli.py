@@ -290,8 +290,8 @@ def main(argv=None):
         snapshots = list(hio.list_snapshots())
         if snapshots:
             for snap in snapshots:
-                ts = datetime.fromtimestamp(snap["created_at"]).isoformat()
-                print(f"{snap['name']}  {snap['path']} - created at {ts}")
+                ts = datetime.fromtimestamp(snap.created_at).isoformat()
+                print(f"{snap.name}  {snap.path} - created at {ts}")
         else:
             print("No snapshots found.")
         return 0

@@ -19,7 +19,7 @@ import os
 import queue
 import threading
 from dataclasses import dataclass
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, NamedTuple, Optional
 
 from hashio import config
 from hashio.cache import Cache
@@ -69,6 +69,60 @@ def _async_gen(method):
             await run(None, it.close)
 
     return wrapper
+
+
+def _async_list(method):
+    """Async twin of a short generator method: ``async for x in h.query_async()``.
+
+    The method runs to completion in one thread, because SQLite connections
+    cannot move between the threads an executor would spread its steps over.
+    """
+
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        call = functools.partial(method, self, *args, **kwargs)
+        run = asyncio.get_running_loop().run_in_executor
+        for item in await run(None, lambda: list(call())):
+            yield item
+
+    return wrapper
+
+
+class Mismatch(NamedTuple):
+    """A file that failed verification; ``value`` is None when it is missing."""
+
+    algo: str
+    value: Optional[str]  # the checksum found now
+    path: str
+
+
+class CacheRow(NamedTuple):
+    """One cached checksum, as stored in the cache database."""
+
+    id: int
+    path: str
+    mtime: float
+    algo: str
+    value: str
+    size: int
+    inode: str
+    updated_at: float
+
+
+class Snapshot(NamedTuple):
+    """A named snapshot in the cache database."""
+
+    id: int
+    name: str
+    path: str
+    created_at: float
+
+
+class Change(NamedTuple):
+    """A path that differs between two snapshots."""
+
+    change: str  # "added", "removed" or "changed"
+    path: str
 
 
 def common_root(paths) -> str:
@@ -144,7 +198,15 @@ class Hashio:
             use_cache=self.use_cache or bool(self.snapshot),
             db=self.db,
         )
-        thread = threading.Thread(target=worker.run, daemon=True)
+        failure = []
+
+        def run():
+            try:
+                worker.run()
+            except BaseException as error:  # re-raised in the caller's thread
+                failure.append(error)
+
+        thread = threading.Thread(target=run, daemon=True)
         thread.start()
         try:
             # is_alive() first: once the pool has exited, every result is queued
@@ -167,6 +229,8 @@ class Hashio:
                     except queue.Empty:
                         pass
             thread.join()
+        if failure:
+            raise failure[0]
 
         aggregates = []
         for reference, group in selection.sequences.items():
@@ -186,41 +250,42 @@ class Hashio:
             )
         yield from aggregates
 
-    def verify(self, manifest: str, other: Optional[str] = None) -> Iterator[Tuple]:
+    def verify(self, manifest: str, other: Optional[str] = None) -> Iterator[Mismatch]:
         """Check a manifest against disk, or two manifests (``--verify``).
 
         Manifest paths are resolved against ``start``, or the manifest's
         folder when ``start`` is unset; ``hash`` writes them relative to
         ``start`` or the current folder, so set ``start`` for both.
 
-        :yields: ``(algo, value, path)`` for each mismatch; ``value`` is
-            ``None`` when the file is missing
+        :yields: a ``Mismatch(algo, value, path)`` for each mismatch;
+            ``value`` is ``None`` when the file is missing
         """
         if other is None:
-            yield from verify_checksums(
+            found = verify_checksums(
                 manifest, start=self.start, uncompress=self.uncompress, missing=True
             )
         else:
-            yield from verify_caches(manifest, other)
+            found = verify_caches(manifest, other)
+        yield from (Mismatch(*item) for item in found)
 
-    def query(self, path: str, since: Optional[str] = None) -> Iterator[Tuple]:
-        """Yield cache rows for ``path`` (``--query``, ``--since``)."""
+    def query(self, path: str, since: Optional[str] = None) -> Iterator[CacheRow]:
+        """Yield a ``CacheRow`` per cache entry for ``path`` (``--query``)."""
         cache = Cache(self.db)
         try:
-            yield from cache.query(path, self.algo, since)
+            yield from (CacheRow(*row) for row in cache.query(path, self.algo, since))
         finally:
             cache.close()
 
-    def list_snapshots(self) -> Iterator[dict]:
-        """Yield snapshot records from the cache (``--list-snapshots``)."""
+    def list_snapshots(self) -> Iterator[Snapshot]:
+        """Yield a ``Snapshot`` per cache snapshot (``--list-snapshots``)."""
         cache = Cache(self.db)
         try:
-            yield from cache.list_snapshots()
+            yield from (Snapshot(**snap) for snap in cache.list_snapshots())
         finally:
             cache.close()
 
-    def diff(self, snapshot1: str, snapshot2: str) -> Iterator[Tuple[str, str]]:
-        """Yield ``(change, path)`` between two snapshots under ``start`` (``--diff``).
+    def diff(self, snapshot1: str, snapshot2: str) -> Iterator[Change]:
+        """Yield a ``Change(change, path)`` between two snapshots under ``start``.
 
         ``change`` is "added", "removed" or "changed".
         """
@@ -234,7 +299,7 @@ class Hashio:
             for path in changes[change]:
                 try:
                     if os.path.commonpath([os.path.abspath(path), root]) == root:
-                        yield change, path
+                        yield Change(change, path)
                 except ValueError:  # different Windows drives
                     continue
 
@@ -253,9 +318,9 @@ class Hashio:
         Cache(self.db).close()  # Cache() runs the schema update on open
 
     hash_async = _async_gen(hash)
-    verify_async = _async_gen(verify)
-    query_async = _async_gen(query)
-    list_snapshots_async = _async_gen(list_snapshots)
-    diff_async = _async_gen(diff)
+    verify_async = _async_list(verify)
+    query_async = _async_list(query)
+    list_snapshots_async = _async_list(list_snapshots)
+    diff_async = _async_list(diff)
     merge_async = _async(merge)
     update_cache_async = _async(update_cache)

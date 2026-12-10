@@ -67,7 +67,28 @@ def test_cache_and_snapshot(tree: Path, hio: hashio.Hashio) -> None:
     hio.start = str(tree)
     # shortcut: only checks diff() runs; snapshot contents are wrong upstream
     assert all(c in ("added", "removed", "changed") for c, _ in hio.diff("one", "two"))
-    assert {s["name"] for s in hio.list_snapshots()} == {"one", "two"}
+    assert {s.name for s in hio.list_snapshots()} == {"one", "two"}
+    [row] = hio.query(str(tree / "sub" / "b.txt"))
+    assert (row.value, row.algo, row.size) == (xxh(tree / "sub" / "b.txt"), "xxh64", 1)
+
+
+def test_merge_into_other_db(tree: Path, hio: hashio.Hashio, tmp_path_factory) -> None:
+    list(hio.hash(tree))
+    other = hashio.Hashio(db=str(tmp_path_factory.mktemp("db2") / "other.sql"))
+    assert not list(other.query(str(tree / "a.txt")))
+    other.merge(hio.db)
+    assert [r.value for r in other.query(str(tree / "a.txt"))] == [xxh(tree / "a.txt")]
+    with pytest.raises(FileNotFoundError):
+        other.merge(str(tree / "missing.sql"))
+
+
+def test_worker_failure_is_raised(tree: Path, hio: hashio.Hashio, monkeypatch) -> None:
+    def fail(self):
+        raise RuntimeError("merge failed")
+
+    monkeypatch.setattr("hashio.worker.HashWorker.merge", fail)
+    with pytest.raises(RuntimeError, match="merge failed"):
+        list(hio.hash(tree))
 
 
 def test_verify_manifest(tree: Path, hio: hashio.Hashio) -> None:
@@ -159,3 +180,20 @@ def test_async(tree: Path, hio: hashio.Hashio) -> None:
         return {r.path: r.value async for r in hio.hash_async(tree)}
 
     assert asyncio.run(collect()) == {r.path: r.value for r in hio.hash(tree)}
+
+
+def test_async_cache_methods_survive_thread_hops(tree: Path, hio) -> None:
+    hio.snapshot = "one"
+    list(hio.hash(tree))
+
+    async def collect():
+        rows = []
+        async for row in hio.query_async(str(tree) + "/*"):
+            rows.append(row)
+            # occupy pool threads so a per-step executor call would hop threads
+            loop = asyncio.get_running_loop()
+            await asyncio.gather(*[loop.run_in_executor(None, int) for _ in range(8)])
+        return rows, [s.name async for s in hio.list_snapshots_async()]
+
+    rows, names = asyncio.run(collect())
+    assert len(rows) >= 4 and names == ["one"]

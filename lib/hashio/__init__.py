@@ -38,7 +38,7 @@ __prog__ = "hashio"
 __version__ = "0.5.5"
 
 
-_API = ("Hashio", "Result")
+_API = ("Hashio", "Result", "Mismatch", "CacheRow", "Snapshot", "Change")
 
 
 def __getattr__(name):
