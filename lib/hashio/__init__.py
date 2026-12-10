@@ -35,10 +35,10 @@ Custom file and directory checksum tool.
 
 __author__ = "ryan@rsgalloway.com"
 __prog__ = "hashio"
-__version__ = "0.5.3"
+__version__ = "0.5.5"
 
 
-_API = ("Hashio", "Result")
+_API = ("Hashio", "Result", "Mismatch", "CacheRow", "Snapshot", "Change")
 
 
 def __getattr__(name):

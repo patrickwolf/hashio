@@ -290,8 +290,8 @@ def main(argv=None):
         snapshots = list(hio.list_snapshots())
         if snapshots:
             for snap in snapshots:
-                ts = datetime.fromtimestamp(snap["created_at"]).isoformat()
-                print(f"{snap['name']}  {snap['path']} - created at {ts}")
+                ts = datetime.fromtimestamp(snap.created_at).isoformat()
+                print(f"{snap.name}  {snap.path} - created at {ts}")
         else:
             print("No snapshots found.")
         return 0
@@ -310,10 +310,12 @@ def main(argv=None):
                 print(f"file not found: {config.CACHE_FILENAME}")
                 return 0
             for algo, value, miss in hio.verify(config.CACHE_FILENAME):
-                print("{0} {1}".format(algo, miss))
+                if value is not None:  # missing files are logged
+                    print("{0} {1}".format(algo, miss))
         elif len(args.verify) == 1:
             for algo, value, miss in hio.verify(args.verify[0]):
-                print("{0} {1}".format(algo, miss))
+                if value is not None:  # missing files are logged
+                    print("{0} {1}".format(algo, miss))
         elif len(args.verify) == 2:
             for algo, value, miss in hio.verify(*args.verify):
                 print("{0} {1}".format(value, miss))
@@ -370,6 +372,8 @@ def main(argv=None):
         for result in results:
             if result.kind == "sequence":
                 aggregates.append(result)
+                continue
+            if result.kind == "error":  # already logged by the worker
                 continue
             total_files += 1
             total_bytes += result.size

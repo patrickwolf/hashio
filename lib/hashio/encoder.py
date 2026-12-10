@@ -648,12 +648,15 @@ def dedupe_caches(target: str, source: str, algo: str = config.DEFAULT_ALGO):
     return [(t, s) for t, s in dedupe_cache_gen(target, source, algo=algo)]
 
 
-def verify_checksums(path: str, start: str = None, uncompress: bool = False):
+def verify_checksums(
+    path: str, start: str = None, uncompress: bool = False, missing: bool = False
+):
     """Generator that yields a data tuple for hash misses in a previously
     generated output file. Compares mtimes in the output file with the
     filesystem.
 
     :param path: path to hash file
+    :param missing: also yield (algo, None, filepath) for missing files
     :yields: tuple of (algo, hash value, filepath)
     """
     from hashio.exporter import get_exporter_class
@@ -687,6 +690,8 @@ def verify_checksums(path: str, start: str = None, uncompress: bool = False):
             # check if file exists and compare mtimes
             if not os.path.exists(hash_path):
                 logger.warning("missing: %s", filepath)
+                if missing:
+                    yield (algo, None, filepath)
                 continue
             # if mtimes match, skip
             elif metadata.get("mtime") == os.stat(hash_path).st_mtime:

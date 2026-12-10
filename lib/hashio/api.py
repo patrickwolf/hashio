@@ -12,14 +12,12 @@ MAX_PROCS, ...) read by :mod:`hashio.config`. Call ``hash`` under
 ``if __name__ == "__main__":`` in scripts: it starts worker processes.
 """
 
-import asyncio
 import functools
 import multiprocessing
 import os
-import queue
 import threading
 from dataclasses import dataclass
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, NamedTuple, Optional
 
 from hashio import config
 from hashio.cache import Cache
@@ -38,6 +36,8 @@ def _async(method):
 
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
+        import asyncio  # deferred: the CLI never needs it
+
         call = functools.partial(method, self, *args, **kwargs)
         return await asyncio.get_running_loop().run_in_executor(None, call)
 
@@ -49,19 +49,84 @@ def _async_gen(method):
 
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
-        loop = asyncio.get_running_loop()
-        it = method(self, *args, **kwargs)
+        import asyncio  # deferred: the CLI never needs it
+
+        run = asyncio.get_running_loop().run_in_executor
+        it = await run(None, functools.partial(method, self, *args, **kwargs))
         done = object()
+        step = None
         try:
             while True:
-                item = await loop.run_in_executor(None, next, it, done)
+                step = run(None, next, it, done)
+                # shielded so a cancel leaves the step itself running
+                item = await asyncio.shield(step)
                 if item is done:
                     return
                 yield item
         finally:
-            await loop.run_in_executor(None, it.close)
+            if step is not None and not step.done():
+                # cancelled mid-step: the generator is still running in its
+                # thread and cannot be closed until that step returns
+                await asyncio.wait([step])
+            await run(None, it.close)
 
     return wrapper
+
+
+def _async_list(method):
+    """Async twin of a short generator method: ``async for x in h.query_async()``.
+
+    The method runs to completion in one thread, because SQLite connections
+    cannot move between the threads an executor would spread its steps over.
+    """
+
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        import asyncio  # deferred: the CLI never needs it
+
+        call = functools.partial(method, self, *args, **kwargs)
+        run = asyncio.get_running_loop().run_in_executor
+        for item in await run(None, lambda: list(call())):
+            yield item
+
+    return wrapper
+
+
+class Mismatch(NamedTuple):
+    """A file that failed verification; ``value`` is None when it is missing."""
+
+    algo: str
+    value: Optional[str]  # the checksum found now
+    path: str
+
+
+class CacheRow(NamedTuple):
+    """One cached checksum, as stored in the cache database."""
+
+    id: int
+    path: str
+    mtime: float
+    algo: str
+    value: str
+    size: int
+    inode: str
+    updated_at: float
+
+
+class Snapshot(NamedTuple):
+    """A named snapshot in the cache database."""
+
+    id: int
+    name: str
+    path: str
+    created_at: float
+
+
+class Change(NamedTuple):
+    """A path that differs between two snapshots."""
+
+    change: str  # "added", "removed" or "changed"
+    path: str
 
 
 def common_root(paths) -> str:
@@ -99,10 +164,13 @@ class Hashio:
 
         Yields one ``Result`` per file as it finishes, then one result with
         ``kind="sequence"`` per sequence holding its aggregate checksum.
+        A file that could not be hashed yields a result with ``kind="error"``,
+        an empty ``value`` and the reason in ``error``.
         Writes ``outfile``, the cache and ``snapshot`` when those are set.
 
-        :raises ValueError: on missing inputs, an unknown algorithm, or a
-            sequence whose frames could not all be hashed
+        :raises ValueError: when called, on missing inputs or an unknown
+            algorithm; while iterating, on a sequence whose frames could not
+            all be hashed
         """
         if not get_encoder_class(self.algo):
             raise ValueError(f"Unsupported algorithm: {self.algo}")
@@ -111,6 +179,10 @@ class Hashio:
             raise ValueError(
                 "Sequence aggregates require a checksum algorithm, not null"
             )
+        return self._hash(selection)
+
+    def _hash(self, selection) -> Iterator[Result]:
+        """Run the scan for ``hash``, which validates before returning this."""
         frames = {f for group in selection.sequences.values() for f in group}
         frame_hashes = {}
 
@@ -130,29 +202,37 @@ class Hashio:
             use_cache=self.use_cache or bool(self.snapshot),
             db=self.db,
         )
-        thread = threading.Thread(target=worker.run, daemon=True)
+        failure = []
+
+        def run():
+            try:
+                worker.run()
+            except BaseException as error:  # re-raised in the caller's thread
+                failure.append(error)
+            finally:
+                results.put(None)  # every worker has exited: no more results
+
+        thread = threading.Thread(target=run, daemon=True)
         thread.start()
+        batch = ()
         try:
-            # is_alive() first: once the pool has exited, every result is queued
-            while thread.is_alive() or not results.empty():
-                try:
-                    result = results.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if result.path in frames:
-                    frame_hashes[result.path] = result
-                yield result
+            while batch is not None:
+                for result in batch:
+                    if result.kind == "file" and result.path in frames:
+                        frame_hashes[result.path] = result
+                    yield result
+                batch = results.get()
         finally:
-            if thread.is_alive():  # consumer stopped early or was interrupted
+            if batch is not None:  # consumer stopped early or was interrupted
                 # graceful cancel: worker.stop() kills processes that may hold
                 # the shared lock; keep draining so none block on exit
                 worker.done.set()
-                while thread.is_alive():
-                    try:
-                        results.get(timeout=0.1)
-                    except queue.Empty:
-                        pass
+                while results.get() is not None:
+                    pass
             thread.join()
+            results.close()  # ends this process's feeder thread for the queue
+        if failure:
+            raise failure[0]
 
         aggregates = []
         for reference, group in selection.sequences.items():
@@ -172,36 +252,42 @@ class Hashio:
             )
         yield from aggregates
 
-    def verify(self, manifest: str, other: Optional[str] = None) -> Iterator[Tuple]:
+    def verify(self, manifest: str, other: Optional[str] = None) -> Iterator[Mismatch]:
         """Check a manifest against disk, or two manifests (``--verify``).
 
-        :yields: ``(algo, value, path)`` for each mismatch
+        Manifest paths are resolved against ``start``, or the manifest's
+        folder when ``start`` is unset; ``hash`` writes them relative to
+        ``start`` or the current folder, so set ``start`` for both.
+
+        :yields: a ``Mismatch(algo, value, path)`` for each mismatch;
+            ``value`` is ``None`` when the file is missing
         """
         if other is None:
-            yield from verify_checksums(
-                manifest, start=self.start, uncompress=self.uncompress
+            found = verify_checksums(
+                manifest, start=self.start, uncompress=self.uncompress, missing=True
             )
         else:
-            yield from verify_caches(manifest, other)
+            found = verify_caches(manifest, other)
+        yield from (Mismatch(*item) for item in found)
 
-    def query(self, path: str, since: Optional[str] = None) -> Iterator[Tuple]:
-        """Yield cache rows for ``path`` (``--query``, ``--since``)."""
+    def query(self, path: str, since: Optional[str] = None) -> Iterator[CacheRow]:
+        """Yield a ``CacheRow`` per cache entry for ``path`` (``--query``)."""
         cache = Cache(self.db)
         try:
-            yield from cache.query(path, self.algo, since)
+            yield from (CacheRow(*row) for row in cache.query(path, self.algo, since))
         finally:
             cache.close()
 
-    def list_snapshots(self) -> Iterator[dict]:
-        """Yield snapshot records from the cache (``--list-snapshots``)."""
+    def list_snapshots(self) -> Iterator[Snapshot]:
+        """Yield a ``Snapshot`` per cache snapshot (``--list-snapshots``)."""
         cache = Cache(self.db)
         try:
-            yield from cache.list_snapshots()
+            yield from (Snapshot(**snap) for snap in cache.list_snapshots())
         finally:
             cache.close()
 
-    def diff(self, snapshot1: str, snapshot2: str) -> Iterator[Tuple[str, str]]:
-        """Yield ``(change, path)`` between two snapshots under ``start`` (``--diff``).
+    def diff(self, snapshot1: str, snapshot2: str) -> Iterator[Change]:
+        """Yield a ``Change(change, path)`` between two snapshots under ``start``.
 
         ``change`` is "added", "removed" or "changed".
         """
@@ -215,7 +301,7 @@ class Hashio:
             for path in changes[change]:
                 try:
                     if os.path.commonpath([os.path.abspath(path), root]) == root:
-                        yield change, path
+                        yield Change(change, path)
                 except ValueError:  # different Windows drives
                     continue
 
@@ -234,9 +320,9 @@ class Hashio:
         Cache(self.db).close()  # Cache() runs the schema update on open
 
     hash_async = _async_gen(hash)
-    verify_async = _async_gen(verify)
-    query_async = _async_gen(query)
-    list_snapshots_async = _async_gen(list_snapshots)
-    diff_async = _async_gen(diff)
+    verify_async = _async_list(verify)
+    query_async = _async_list(query)
+    list_snapshots_async = _async_list(list_snapshots)
+    diff_async = _async_list(diff)
     merge_async = _async(merge)
     update_cache_async = _async(update_cache)
