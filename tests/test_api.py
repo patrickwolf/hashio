@@ -99,7 +99,9 @@ def test_verify_manifest(tree: Path, hio: hashio.Hashio) -> None:
 
     (tree / "a.txt").write_bytes(b"changed")
     (tree / "sub" / "b.txt").unlink()
-    assert {(value, path) for _, value, path in hio.verify(hio.outfile)} == {
+    # manifests store "/" separators, so Windows paths come back mixed
+    found = {(m.value, os.path.normpath(m.path)) for m in hio.verify(hio.outfile)}
+    assert found == {
         (xxh(tree / "a.txt"), str(tree / "a.txt")),
         (None, str(tree / "sub" / "b.txt")),
     }
