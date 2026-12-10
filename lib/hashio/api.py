@@ -212,12 +212,13 @@ class Hashio:
             # is_alive() first: once the pool has exited, every result is queued
             while thread.is_alive() or not results.empty():
                 try:
-                    result = results.get(timeout=0.1)
+                    batch = results.get(timeout=0.1)
                 except queue.Empty:
                     continue
-                if result.kind == "file" and result.path in frames:
-                    frame_hashes[result.path] = result
-                yield result
+                for result in batch:
+                    if result.kind == "file" and result.path in frames:
+                        frame_hashes[result.path] = result
+                    yield result
         finally:
             if thread.is_alive():  # consumer stopped early or was interrupted
                 # graceful cancel: worker.stop() kills processes that may hold

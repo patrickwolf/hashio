@@ -56,6 +56,12 @@ from hashio.utils import (
 # wait time in seconds to check for queue emptiness
 WAIT_TIME = 0.25
 
+# results travel to the API in batches: one queue message per file costs more
+# than hashing a small file
+RESULT_BATCH_SIZE = 64
+RESULT_BATCH_SECONDS = 0.05
+RESULT_BATCH_MAX_FILE = 1024 * 1024  # flush before hashing anything slower
+
 # size of the shared memory buffer for current file path
 CURRENT_FILE_BUFFER_SIZE = 512
 
@@ -157,8 +163,8 @@ class HashWorker:
         :param paths: resolved files/directories to hash; defaults to ``[path]``
         :param display_paths: files to print even when verbose output is disabled
         :param console_roots: scan roots mapped to the original console path form
-        :param result_queue: optional multiprocessing queue receiving a
-            :class:`Result` per hashed file
+        :param result_queue: optional multiprocessing queue receiving lists
+            of :class:`Result`, one per hashed file
         :param db: cache database path
         """
         self.path = path
@@ -173,6 +179,8 @@ class HashWorker:
             if os.path.isdir(root)
         ]
         self.result_queue = result_queue
+        self.result_batch = []  # per process
+        self.result_flushed = 0.0
         self.db = db
         self.display_paths = {
             os.path.normcase(os.path.abspath(p)) for p in (display_paths or [])
@@ -301,6 +309,8 @@ class HashWorker:
         metadata = get_metadata(path)
         mtime = metadata["mtime"]
         size = metadata["size"]
+        if size > RESULT_BATCH_MAX_FILE:
+            self.flush_results()  # don't hold earlier results behind a big file
         cache = None
         if self.use_cache:
             # get the global cache instance
@@ -391,17 +401,34 @@ class HashWorker:
             with self.lock:
                 self.exporter.write(normalized_path, metadata)
 
-        if self.result_queue is not None:
-            self.result_queue.put(
-                Result(
-                    os.path.abspath(path),
-                    value,
-                    self.algo,
-                    size,
-                    bool(cached_hash),
-                    self.console_path(path),
-                )
+        self.emit(path, value, size, bool(cached_hash))
+
+    def emit(self, path, value, size, cached, kind="file", error=""):
+        """Queue a :class:`Result` for ``result_queue``, sent in batches."""
+        if self.result_queue is None:
+            return
+        self.result_batch.append(
+            Result(
+                os.path.abspath(path),
+                value,
+                self.algo,
+                size,
+                cached,
+                self.console_path(path),
+                kind,
+                error,
             )
+        )
+        if len(self.result_batch) >= RESULT_BATCH_SIZE:
+            self.flush_results()
+
+    def flush_results(self, min_age: float = 0.0):
+        """Send batched results that have waited at least ``min_age`` seconds."""
+        now = time.monotonic()
+        if self.result_batch and now - self.result_flushed >= min_age:
+            self.result_queue.put(self.result_batch)
+            self.result_batch = []
+            self.result_flushed = now
 
     def write(self, data: dict):
         """Write hash result to this worker's temp cache."""
@@ -567,57 +594,46 @@ class HashWorker:
     def main(worker):
         """Worker function that walks folders and adds data to the queue."""
         worker.started.wait()
-        while True:
-            data = None
-            try:
-                if worker.done.is_set():
-                    # cancelled: exit without waiting to flush queued tasks
-                    worker.queue.cancel_join_thread()
+        try:
+            while True:
+                data = None
+                try:
+                    worker.flush_results(RESULT_BATCH_SECONDS)
+                    if worker.done.is_set():
+                        # cancelled: exit without waiting to flush queued tasks
+                        worker.queue.cancel_join_thread()
+                        break
+                    data = worker.queue.get(True, timeout=WAIT_TIME)
+                    if data == -1:
+                        break
+                    task = data["task"]
+                    if task == "search_paths":
+                        worker.explore_paths(data["paths"])
+                    elif task == "search":
+                        worker.explore_path(data["path"])
+                    elif task == "hash":
+                        worker.do_hash(data["path"])
+                    elif task == "write":
+                        worker.write(data)
+                    elif task == "merge":
+                        worker.merge()
+                except queue.Empty:
+                    if worker.done.is_set():
+                        # cancelled: an exited worker may hold the queue's write
+                        # lock, so joining the feeder thread could block forever
+                        worker.queue.cancel_join_thread()
                     break
-                data = worker.queue.get(True, timeout=WAIT_TIME)
-                if data == -1:
-                    break
-                task = data["task"]
-                if task == "search_paths":
-                    worker.explore_paths(data["paths"])
-                elif task == "search":
-                    worker.explore_path(data["path"])
-                elif task == "hash":
-                    worker.do_hash(data["path"])
-                elif task == "write":
-                    worker.write(data)
-                elif task == "merge":
-                    worker.merge()
-            except queue.Empty:
-                if worker.done.is_set():
-                    # cancelled: an exited worker may hold the queue's write
-                    # lock, so joining the feeder thread could block forever
+                except (KeyboardInterrupt, EOFError):
+                    # don't block process exit flushing tasks nobody will read
                     worker.queue.cancel_join_thread()
-                break
-            except (KeyboardInterrupt, EOFError):
-                # don't block process exit flushing tasks nobody will read
-                worker.queue.cancel_join_thread()
-                break  # clean exit
-            except Exception as err:
-                logger.error(err)
-                if (
-                    worker.result_queue is not None
-                    and isinstance(data, dict)
-                    and data.get("task") == "hash"
-                ):
-                    path = data["path"]
-                    worker.result_queue.put(
-                        Result(
-                            os.path.abspath(path),
-                            "",
-                            worker.algo,
-                            0,
-                            False,
-                            worker.console_path(path),
-                            "error",
-                            str(err),
-                        )
-                    )
+                    break  # clean exit
+                except Exception as err:
+                    logger.error(err)
+                    if isinstance(data, dict) and data.get("task") == "hash":
+                        worker.emit(data["path"], "", 0, False, "error", str(err))
+        finally:
+            if not worker.done.is_set():  # a cancelled caller reads no more
+                worker.flush_results()
 
 
 def run_profiled(path: str):
