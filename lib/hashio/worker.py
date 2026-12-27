@@ -44,7 +44,7 @@ from typing import Iterable, Mapping, NamedTuple, Optional, Union
 
 from hashio import config, utils
 from hashio.cache import Cache
-from hashio.encoder import checksum_file
+from hashio.encoder import Cancelled, checksum_file
 from hashio.logger import logger
 from hashio.utils import (
     get_metadata,
@@ -146,6 +146,7 @@ class HashWorker:
         console_roots: Optional[Mapping[str, str]] = None,
         result_queue=None,
         db: str = config.DEFAULT_DB_PATH,
+        done=None,
     ) -> None:
         """Initializes a HashWorker instance.
 
@@ -166,6 +167,7 @@ class HashWorker:
         :param result_queue: optional multiprocessing queue receiving lists
             of :class:`Result`, one per hashed file
         :param db: cache database path
+        :param done: optional multiprocessing event; setting it cancels the scan
         """
         self.path = path
         self.paths = list(paths) if paths is not None else [path]
@@ -215,7 +217,7 @@ class HashWorker:
         # Workers must not time out before run() submits the initial scan.
         self.started = Event()
         # created before the pool so worker processes share it
-        self.done = Event()
+        self.done = done or Event()
         self.pool = Pool(self.procs, HashWorker.main, (self,))
 
     def __str__(self):
@@ -353,11 +355,14 @@ class HashWorker:
                     buffer_size=self.buffer_size,
                     uncompress=do_uncompress,
                     with_size=True,
+                    done=self.done,
                 )
                 metadata[self.algo] = value
                 metadata = update_output_metadata(
                     metadata, path, size, uncompress=do_uncompress
                 )
+            except Cancelled:
+                return
             except OSError as e:
                 logger.debug(str(e))
                 return

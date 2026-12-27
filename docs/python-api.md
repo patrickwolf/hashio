@@ -33,14 +33,31 @@ name or converts with `._asdict()`: `Result` (`path`, `value`, `algo`, `size`,
 `updated_at`), `Change` (`change`, `path`) and `Snapshot` (`id`, `name`,
 `path`, `created_at`).
 
-Each method has an async twin: `hash_async`, `verify_async`, `query_async`,
-`diff_async`, `list_snapshots_async` (async generators) and `merge_async`,
-`update_cache_async` (coroutines):
+The two methods that can run for minutes, `hash` and `verify`, have async twins,
+`hash_async` and `verify_async`. Snapshots are taken by `hash_async` when
+`snapshot` is set:
 
 ```python
 async for result in h.hash_async("shots/"):
     print(result.value, result.path)
 ```
+
+The other methods are usually short database calls. To keep an event loop free,
+run them in a thread with `asyncio.to_thread` (Python 3.9+). `query`, `diff` and
+`list_snapshots` are generators, so collect them with `list` inside the thread:
+
+```python
+import asyncio
+
+rows = await asyncio.to_thread(lambda: list(h.query("/shots/*")))
+changes = await asyncio.to_thread(lambda: list(h.diff("snap1", "snap2")))
+snaps = await asyncio.to_thread(lambda: list(h.list_snapshots()))
+await asyncio.to_thread(h.merge, "other.sql")
+await asyncio.to_thread(h.update_cache)
+```
+
+On Python 3.8, use `await asyncio.get_running_loop().run_in_executor(None, call)`
+with the same function or lambda as `call`.
 
 | Setting | CLI flag | Default |
 |---|---|---|
@@ -54,8 +71,8 @@ async for result in h.hash_async("shots/"):
 | `force` | `-f` | False |
 | `uncompress` | `--uncompress` | False |
 
-Breaking out of a `hash()` loop, or cancelling a task iterating `hash_async()`,
-cancels the scan cleanly. Bad inputs raise `ValueError` when `hash()` is called.
+Breaking out of a `hash()` loop, or cancelling a task iterating `hash_async()`
+or `verify_async()`, stops the work cleanly, even part way through a large file. Bad inputs raise `ValueError` when `hash()` is called.
 Manifest paths are written relative to `start` (default: the current folder) and
 verified against `start` (default: the manifest's folder), so set `start` when
 the two differ. Put code that calls `hash()` under `if __name__ == "__main__":`

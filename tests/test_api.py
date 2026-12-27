@@ -2,13 +2,14 @@
 
 import asyncio
 import os
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
 import hashio
-from hashio import api
 from hashio.encoder import XXH64Encoder, checksum_file, composite_hash
 
 
@@ -142,60 +143,65 @@ def test_unhashable_file_yields_error(tree: Path, hio: hashio.Hashio) -> None:
     assert sum(r.kind == "file" for r in results.values()) == 5
 
 
-def test_async_cancel() -> None:
-    """Cancelling while a step is still running in its thread closes cleanly."""
-    release, closed = threading.Event(), threading.Event()
-
-    class Slow:
-        def steps(self):
-            try:
-                yield 1
-                release.wait(10)  # still running when the task is cancelled
-                yield 2
-            finally:
-                closed.set()
-
-        steps_async = api._async_gen(steps)
+@pytest.mark.skipif(os.name == "nt", reason="needs sparse files")
+@pytest.mark.parametrize("method", ["hash_async", "verify_async"])
+def test_async_cancel_inside_a_file(tmp_path: Path, method) -> None:
+    """Cancelling stops the read of a large file and raises CancelledError."""
+    big = tmp_path / "big.bin"
+    with open(big, "wb") as f:
+        f.truncate(64 * 1024**3)  # sparse: minutes to read, no disk used
+    manifest = tmp_path / "hash.json"
+    manifest.write_text('{"big.bin": {"name": "big.bin", "mtime": 1, "md5": "0"}}')
+    hio = hashio.Hashio(algo="md5", procs=2)
+    target = big if method == "hash_async" else str(manifest)
 
     async def run():
-        first = asyncio.Event()
-
         async def consume():
-            async for _ in Slow().steps_async():
-                first.set()
+            async for _ in getattr(hio, method)(target):
+                pass
 
         task = asyncio.ensure_future(consume())
-        await first.wait()
-        await asyncio.sleep(0.05)  # let the second step start
+        await asyncio.sleep(1)  # let the read start
+        assert not task.done()
+        start = time.monotonic()
         task.cancel()
-        threading.Timer(0.1, release.set).start()
         with pytest.raises(asyncio.CancelledError):
             await task
+        return time.monotonic() - start
 
-    asyncio.run(run())
-    assert closed.is_set()
+    assert asyncio.run(run()) < 10
 
 
 def test_async(tree: Path, hio: hashio.Hashio) -> None:
+    hio.outfile = str(tree / "hash.json")
+    hio.start = str(tree)
+
     async def collect():
-        await hio.update_cache_async()
-        return {r.path: r.value async for r in hio.hash_async(tree)}
+        hashed = {r.path: r.value async for r in hio.hash_async(tree)}
+        (tree / "a.txt").write_bytes(b"changed")
+        (tree / "sub" / "b.txt").unlink()
+        return hashed, [m async for m in hio.verify_async(hio.outfile)]
 
-    assert asyncio.run(collect()) == {r.path: r.value for r in hio.hash(tree)}
+    hashed, found = asyncio.run(collect())
+    assert len(hashed) == 5 and hashed[str(tree / "shot.0001.png")] == xxh(
+        tree / "shot.0001.png"
+    )
+    assert len(found) == 2 and found == list(hio.verify(hio.outfile))
 
 
-def test_async_cache_methods_survive_thread_hops(tree: Path, hio) -> None:
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="needs asyncio.to_thread")
+def test_documented_thread_calls(tree: Path, hio, tmp_path_factory) -> None:
+    """The documented way to run the methods that have no async twin."""
     hio.snapshot = "one"
     list(hio.hash(tree))
+    other = hashio.Hashio(db=str(tmp_path_factory.mktemp("db2") / "other.sql"))
 
     async def collect():
-        rows = []
-        async for row in hio.query_async(str(tree) + "/*"):
-            rows.append(row)
-            # occupy pool threads so a per-step executor call would hop threads
-            loop = asyncio.get_running_loop()
-            await asyncio.gather(*[loop.run_in_executor(None, int) for _ in range(8)])
-        return rows, [s.name async for s in hio.list_snapshots_async()]
+        await asyncio.to_thread(other.update_cache)
+        await asyncio.to_thread(other.merge, hio.db)
+        await asyncio.to_thread(lambda: list(hio.diff("one", "one")))
+        rows = await asyncio.to_thread(lambda: list(other.query(str(tree) + "/*")))
+        return rows, await asyncio.to_thread(lambda: list(hio.list_snapshots()))
 
-    rows, names = asyncio.run(collect())
-    assert len(rows) >= 4 and names == ["one"]
+    rows, snaps = asyncio.run(collect())
+    assert len(rows) >= 4 and [s.name for s in snaps] == ["one"]
