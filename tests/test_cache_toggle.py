@@ -5,12 +5,13 @@ import multiprocessing
 import os
 import queue
 import sys
+from types import SimpleNamespace
 
 
 def reload_hashio_modules():
     """Reload hashio config-dependent modules after env changes."""
     for name in list(sys.modules):
-        if name in {"hashio.config", "hashio.cli", "hashio.worker"}:
+        if name in {"hashio.config", "hashio.cli", "hashio.worker", "hashio.api"}:
             sys.modules.pop(name)
 
     importlib.import_module("hashio")
@@ -61,6 +62,7 @@ def test_main_disables_cache_by_default(monkeypatch, tmp_path):
             captured.append(kwargs["use_cache"])
             self.path = kwargs["path"]
             self.total_time = 0
+            self.found = SimpleNamespace(value=0)
 
         def run(self):
             return None
@@ -71,7 +73,7 @@ def test_main_disables_cache_by_default(monkeypatch, tmp_path):
         def progress_bytes(self):
             return 0
 
-    monkeypatch.setattr(cli, "HashWorker", DummyWorker)
+    monkeypatch.setattr(sys.modules["hashio.api"], "HashWorker", DummyWorker)
     monkeypatch.setattr(cli, "get_encoder_class", lambda algo: object())
 
     assert cli.main([str(path)]) == 0
@@ -93,6 +95,7 @@ def test_main_enables_cache_for_snapshot(monkeypatch, tmp_path):
             captured.append(kwargs["use_cache"])
             self.path = kwargs["path"]
             self.total_time = 0
+            self.found = SimpleNamespace(value=0)
 
         def run(self):
             return None
@@ -103,7 +106,7 @@ def test_main_enables_cache_for_snapshot(monkeypatch, tmp_path):
         def progress_bytes(self):
             return 0
 
-    monkeypatch.setattr(cli, "HashWorker", DummyWorker)
+    monkeypatch.setattr(sys.modules["hashio.api"], "HashWorker", DummyWorker)
     monkeypatch.setattr(cli, "get_encoder_class", lambda algo: object())
 
     assert cli.main(["--snapshot", "snap1", str(path)]) == 0
@@ -175,6 +178,7 @@ def test_cli_hashing_without_cache_does_not_require_sqlite(monkeypatch, tmp_path
             captured.append(kwargs["use_cache"])
             self.path = kwargs["path"]
             self.total_time = 0
+            self.found = SimpleNamespace(value=0)
 
         def run(self):
             return None
@@ -185,7 +189,7 @@ def test_cli_hashing_without_cache_does_not_require_sqlite(monkeypatch, tmp_path
         def progress_bytes(self):
             return 0
 
-    monkeypatch.setattr(cli, "HashWorker", DummyWorker)
+    monkeypatch.setattr(sys.modules["hashio.api"], "HashWorker", DummyWorker)
     monkeypatch.setattr(cli, "get_encoder_class", lambda algo: object())
 
     assert cli.main([str(path)]) == 0
