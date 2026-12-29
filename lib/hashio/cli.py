@@ -511,11 +511,11 @@ def main(argv=None):
         while any(t.is_alive() for t in worker_threads):
             # wait for all workers to finish
             for t in worker_threads:
-                safe_join_thread(t, timeout=0.2)
+                t.join(timeout=0.2)
 
             # now wait for progress threads to exit
             for t in progress_threads:
-                safe_join_thread(t, timeout=0.2)
+                t.join(timeout=0.2)
 
     except KeyboardInterrupt:
         stop_workers(workers)
