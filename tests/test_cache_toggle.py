@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import queue
 import sys
+from types import SimpleNamespace
 
 
 def reload_hashio_modules():
