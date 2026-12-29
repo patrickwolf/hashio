@@ -1,13 +1,16 @@
 """Exercise real worker processes, including Python 3.14's forkserver default."""
 
+import gzip
 import hashlib
 import json
 import multiprocessing
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -17,6 +20,7 @@ WORKER_SCRIPT = """
 import multiprocessing
 import os
 import sys
+import time
 import threading
 import time
 
@@ -144,6 +148,7 @@ def test_worker_startup_cleanup(tmp_path: Path, method: str, action: str) -> Non
 import multiprocessing
 import sys
 import time
+import time
 from hashio.worker import HashWorker
 
 if __name__ == '__main__':
@@ -172,3 +177,58 @@ if __name__ == '__main__':
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs process groups")
+def test_ctrl_c_stops_scan(tmp_path: Path) -> None:
+    """Ctrl-C ends the CLI and its workers wherever they are interrupted."""
+    source = tmp_path / "input"
+    source.mkdir()
+    for index in range(3000):
+        (source / str(index)).write_bytes(b"x" * 4096)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "lib")
+    for attempt in range(10):
+        process = subprocess.Popen(
+            [sys.executable, "-m", "hashio.cli", str(source), "-p", "4"],
+            env=env,
+            cwd=str(tmp_path),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        time.sleep(0.3 + attempt * 0.03)
+        try:
+            os.killpg(process.pid, signal.SIGINT)
+            process.wait(15)
+        except ProcessLookupError:  # finished before the signal
+            process.wait(15)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+@pytest.mark.parametrize("procs", ["1", "4"])
+def test_bad_gzip_is_reported_and_skipped(tmp_path: Path, procs: str) -> None:
+    """A truncated or corrupt gzip is logged and does not end the scan."""
+    source = tmp_path / "input"
+    source.mkdir()
+    for index in range(300):
+        (source / "{}.txt".format(index)).write_bytes(b"x")
+    (source / "truncated.gz").write_bytes(gzip.compress(os.urandom(5000))[:2000])
+    (source / "corrupt.gz").write_bytes(b"not gzip")
+    output = tmp_path / "manifest.json"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "lib")
+    result = subprocess.run(
+        [sys.executable, "-m", "hashio.cli", str(source), "-p", procs]
+        + ["--uncompress", "-o", str(output)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(json.loads(output.read_text())) == 300
+    assert "truncated.gz: " in result.stderr and "corrupt.gz: " in result.stderr

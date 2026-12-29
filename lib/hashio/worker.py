@@ -37,6 +37,7 @@ import ctypes
 import multiprocessing
 import os
 import queue
+import signal
 import time
 import uuid
 from multiprocessing import Event, Lock, Pool, Queue, Value
@@ -108,6 +109,8 @@ class HashWorker:
     >>> w = HashWorker(path, outfile="hash.json")
     >>> w.run()
     """
+
+    stopping = False  # set by stop(), which then finalizes instead of run()
 
     def __init__(
         self,
@@ -328,8 +331,8 @@ class HashWorker:
                 metadata = update_output_metadata(
                     metadata, path, size, uncompress=do_uncompress
                 )
-            except OSError as e:
-                logger.debug(str(e))
+            except (OSError, EOFError) as e:  # EOFError: truncated gzip
+                logger.error("%s: %s", path, e)
                 return
 
         # print the result if verbose mode is enabled
@@ -472,6 +475,9 @@ class HashWorker:
 
     def finish(self):
         """Finalize worker resources."""
+        # the pool has exited; a terminated process may still own the old lock,
+        # which would block this final merge forever
+        self.lock = Lock()
         try:
             self.merge()
         finally:
@@ -493,12 +499,17 @@ class HashWorker:
         try:
             self.pool.close()
             self.pool.join()
+        except KeyboardInterrupt:
+            self.stop()  # workers ignore Ctrl-C, so end them here
+            raise
         finally:
-            self.done.set()
-            self.finish()
+            if not self.stopping:
+                self.done.set()
+                self.finish()
 
     def stop(self):
         """Stops the worker and cleans up resources."""
+        self.stopping = True
         self.done.set()
         if self.pool:
             self.pool.terminate()
@@ -534,6 +545,10 @@ class HashWorker:
     @staticmethod
     def main(worker):
         """Worker function that walks folders and adds data to the queue."""
+        # Ctrl-C reaches the whole process group. Interrupting a worker inside a
+        # shared lock leaves it held and hangs the rest, so only the parent
+        # handles it, by calling stop().
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         worker.started.wait()
         while True:
             try:
