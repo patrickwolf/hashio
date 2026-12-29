@@ -41,11 +41,11 @@ import signal
 import time
 import uuid
 from multiprocessing import Event, Lock, Pool, Queue, Value
-from typing import Iterable, Mapping, MutableMapping, Optional, Union
+from typing import Iterable, Mapping, MutableMapping, NamedTuple, Optional, Union
 
 from hashio import config, utils
 from hashio.cache import Cache
-from hashio.encoder import checksum_file
+from hashio.encoder import Cancelled, checksum_file
 from hashio.logger import logger
 from hashio.utils import (
     get_metadata,
@@ -57,11 +57,30 @@ from hashio.utils import (
 # wait time in seconds to check for queue emptiness
 WAIT_TIME = 0.25
 
+# results travel to the API in batches: one queue message per file costs more
+# than hashing a small file
+RESULT_BATCH_SIZE = 64
+RESULT_BATCH_SECONDS = 0.05
+RESULT_BATCH_MAX_FILE = 1024 * 1024  # flush before hashing anything slower
+
 # size of the shared memory buffer for current file path
 CURRENT_FILE_BUFFER_SIZE = 512
 
 # cache the current working directory
 CWD = os.getcwd()
+
+
+class Result(NamedTuple):
+    """One hashed file, or a sequence aggregate when ``kind == "sequence"``."""
+
+    path: str  # absolute file path, or the sequence reference
+    value: str
+    algo: str
+    size: int
+    cached: bool
+    display: str  # path in the form it was given on input
+    kind: str = "file"  # "file", "sequence", or "error" (value is empty)
+    error: str = ""  # why the file could not be hashed
 
 
 def get_encoder(algo: str):
@@ -129,6 +148,9 @@ class HashWorker:
         results: Optional[MutableMapping[str, str]] = None,
         display_paths: Optional[Iterable[str]] = None,
         console_roots: Optional[Mapping[str, str]] = None,
+        result_queue=None,
+        db: str = config.DEFAULT_DB_PATH,
+        done=None,
     ) -> None:
         """Initializes a HashWorker instance.
 
@@ -147,6 +169,10 @@ class HashWorker:
         :param results: optional process-safe mapping receiving per-file checksums
         :param display_paths: files to print even when verbose output is disabled
         :param console_roots: scan roots mapped to the original console path form
+        :param result_queue: optional multiprocessing queue receiving lists
+            of :class:`Result`, one per hashed file
+        :param db: cache database path
+        :param done: optional multiprocessing event; setting it cancels the scan
         """
         self.path = path
         self.paths = list(paths) if paths is not None else [path]
@@ -160,6 +186,10 @@ class HashWorker:
             if os.path.isdir(root)
         ]
         self.results = results
+        self.result_queue = result_queue
+        self.result_batch = []  # per process
+        self.result_flushed = 0.0
+        self.db = db
         self.display_paths = {
             os.path.normcase(os.path.abspath(p)) for p in (display_paths or [])
         }
@@ -175,6 +205,7 @@ class HashWorker:
         self.start_time = 0.0
         self.total_time = 0.0
         self.pending = 0
+        self.found = Value("q", -1)  # files queued; -1 until the walk is complete
         self.verbose = verbose
         self.progress = Value("i", 0)  # shared files counter
         self.bytes_hashed = Value(ctypes.c_ulonglong, 0)  # shared bytes counter
@@ -192,8 +223,9 @@ class HashWorker:
         self.queue = Queue()  # task queue
         # Workers must not time out before run() submits the initial scan.
         self.started = Event()
+        # created before the pool so worker processes share it
+        self.done = done or Event()
         self.pool = Pool(self.procs, HashWorker.main, (self,))
-        self.done = Event()
 
     def __str__(self):
         """Returns a string representation of the worker."""
@@ -228,7 +260,7 @@ class HashWorker:
         logger.debug("Exploring path %s", path)
         logger.debug("Using read buffer size: %s", self.buffer_size)
         if self.use_cache:
-            logger.debug("Using database: %s", config.DEFAULT_DB_PATH)
+            logger.debug("Using database: %s", self.db)
         self.explore_paths([path])
 
     def explore_paths(self, paths: Iterable[Union[str, os.PathLike]]) -> None:
@@ -242,11 +274,14 @@ class HashWorker:
         )
         for path in paths:
             for filename in utils.walk(path, filetype="f", force=self.force):
+                if self.done.is_set():  # cancelled
+                    return
                 key = os.path.normcase(os.path.abspath(filename))
                 if key == output or key in seen:
                     continue
                 seen.add(key)
                 self.add_hash_to_queue(filename)
+        self.found.value = len(seen)
 
     def console_path(self, path: str) -> str:
         """Format a checksum path independently of manifest path normalization.
@@ -284,20 +319,18 @@ class HashWorker:
         metadata = get_metadata(path)
         mtime = metadata["mtime"]
         size = metadata["size"]
+        if size > RESULT_BATCH_MAX_FILE:
+            self.flush_results()  # don't hold earlier results behind a big file
         cache = None
         if self.use_cache:
             # get the global cache instance
             with self.lock:
-                cache = Cache()
+                cache = Cache(self.db)
 
         # normalize the path for consistent output
         normalized_path = get_output_path(
             path, start=self.start, uncompress=self.uncompress
         )
-
-        # skip if the normalized path is the same as the outfile
-        if normalized_path == self.outfile:
-            return
 
         # update the current file in shared memory
         self.update_current_file(path)
@@ -326,14 +359,16 @@ class HashWorker:
                     buffer_size=self.buffer_size,
                     uncompress=do_uncompress,
                     with_size=True,
+                    done=self.done,
                 )
                 metadata[self.algo] = value
                 metadata = update_output_metadata(
                     metadata, path, size, uncompress=do_uncompress
                 )
-            except (OSError, EOFError) as e:  # EOFError: truncated gzip
-                logger.error("%s: %s", path, e)
+            except Cancelled:
                 return
+            except EOFError as e:  # truncated gzip; main() would quit on it
+                raise OSError(str(e)) from e
 
         # print the result if verbose mode is enabled
         if (
@@ -376,6 +411,34 @@ class HashWorker:
 
         if self.results is not None:
             self.results[os.path.abspath(path)] = value
+        self.emit(path, value, size, bool(cached_hash))
+
+    def emit(self, path, value, size, cached, kind="file", error=""):
+        """Queue a :class:`Result` for ``result_queue``, sent in batches."""
+        if self.result_queue is None:
+            return
+        self.result_batch.append(
+            Result(
+                os.path.abspath(path),
+                value,
+                self.algo,
+                size,
+                cached,
+                self.console_path(path),
+                kind,
+                error,
+            )
+        )
+        if len(self.result_batch) >= RESULT_BATCH_SIZE:
+            self.flush_results()
+
+    def flush_results(self, min_age: float = 0.0):
+        """Send batched results that have waited at least ``min_age`` seconds."""
+        now = time.monotonic()
+        if self.result_batch and now - self.result_flushed >= min_age:
+            self.result_queue.put(self.result_batch)
+            self.result_batch = []
+            self.result_flushed = now
 
     def write(self, data: dict):
         """Write hash result to this worker's temp cache."""
@@ -452,7 +515,7 @@ class HashWorker:
 
         # merge the temporary caches into the main cache
         with self.lock:
-            main_cache = Cache()
+            main_cache = Cache(self.db)
 
         merged_paths = set()
 
@@ -547,31 +610,50 @@ class HashWorker:
         """Worker function that walks folders and adds data to the queue."""
         # Ctrl-C reaches the whole process group. Interrupting a worker inside a
         # shared lock leaves it held and hangs the rest, so only the parent
-        # handles it, by calling stop().
+        # handles it, through ``done`` or stop().
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         worker.started.wait()
-        while True:
-            try:
-                data = worker.queue.get(True, timeout=WAIT_TIME)
-                if data == -1:
+        try:
+            while True:
+                data = None
+                try:
+                    worker.flush_results(RESULT_BATCH_SECONDS)
+                    if worker.done.is_set():
+                        # cancelled: exit without waiting to flush queued tasks
+                        worker.queue.cancel_join_thread()
+                        break
+                    data = worker.queue.get(True, timeout=WAIT_TIME)
+                    if data == -1:
+                        break
+                    task = data["task"]
+                    if task == "search_paths":
+                        worker.explore_paths(data["paths"])
+                    elif task == "search":
+                        worker.explore_path(data["path"])
+                    elif task == "hash":
+                        worker.do_hash(data["path"])
+                    elif task == "write":
+                        worker.write(data)
+                    elif task == "merge":
+                        worker.merge()
+                except queue.Empty:
+                    if worker.done.is_set():
+                        # cancelled: an exited worker may hold the queue's write
+                        # lock, so joining the feeder thread could block forever
+                        worker.queue.cancel_join_thread()
                     break
-                task = data["task"]
-                if task == "search_paths":
-                    worker.explore_paths(data["paths"])
-                elif task == "search":
-                    worker.explore_path(data["path"])
-                elif task == "hash":
-                    worker.do_hash(data["path"])
-                elif task == "write":
-                    worker.write(data)
-                elif task == "merge":
-                    worker.merge()
-            except queue.Empty:
-                break
-            except (KeyboardInterrupt, EOFError):
-                break  # clean exit
-            except Exception as err:
-                logger.error(err)
+                except (KeyboardInterrupt, EOFError):
+                    # don't block process exit flushing tasks nobody will read
+                    worker.queue.cancel_join_thread()
+                    break  # clean exit
+                except Exception as err:
+                    path = data.get("path") if isinstance(data, dict) else None
+                    logger.error("%s: %s", path, err)
+                    if path and data.get("task") == "hash":
+                        worker.emit(data["path"], "", 0, False, "error", str(err))
+        finally:
+            if not worker.done.is_set():  # a cancelled caller reads no more
+                worker.flush_results()
 
 
 def run_profiled(path: str):

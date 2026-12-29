@@ -128,6 +128,7 @@ def test_merge_drains_temp_db_queue(monkeypatch, tmp_path):
 
     worker = HashWorker.__new__(HashWorker)
     worker.use_cache = True
+    worker.db = os.fspath(tmp_path / "main.sql")
     worker.temp_cache = None
     worker.lock = multiprocessing.Lock()
     worker.temp_db_queue = queue.Queue()
