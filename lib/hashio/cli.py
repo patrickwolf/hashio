@@ -393,7 +393,7 @@ def main(argv=None):
         print("stopping...")
         return 130
 
-    except ValueError as e:
+    except (ValueError, RuntimeError) as e:
         error = e
 
     finally:

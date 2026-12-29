@@ -165,6 +165,8 @@ class Hashio:
         an empty ``value`` and the reason in ``error``.
         Writes ``outfile``, the cache and ``snapshot`` when those are set.
 
+        :raises RuntimeError: at the end, if a worker process died and files
+            are missing from the results
         :raises ValueError: when called, on missing inputs or an unknown
             algorithm; while iterating, on a sequence whose frames could not
             all be hashed
@@ -212,9 +214,11 @@ class Hashio:
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
+        received = 0
         batch = ()
         try:
             while batch is not None:
+                received += len(batch)
                 for result in batch:
                     if result.kind == "file" and result.path in frames:
                         frame_hashes[result.path] = result
@@ -231,6 +235,10 @@ class Hashio:
             results.close()  # ends this process's feeder thread for the queue
         if failure:
             raise failure[0]
+        if received != worker.found.value:
+            raise RuntimeError(
+                "A worker process died before finishing; results are incomplete"
+            )
 
         aggregates = []
         for reference, group in selection.sequences.items():

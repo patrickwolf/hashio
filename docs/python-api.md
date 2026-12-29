@@ -56,6 +56,8 @@ rows = await h.query_async("/shots/*")
 
 Breaking out of a `hash()` loop, or cancelling a task iterating `hash_async()`
 or `verify_async()`, stops the work cleanly, even part way through a large file. Bad inputs raise `ValueError` when `hash()` is called.
+If a worker process dies, `hash()` raises `RuntimeError` at the end instead of
+returning incomplete results.
 Manifest paths are written relative to `start` (default: the current folder) and
 verified against `start` (default: the manifest's folder), so set `start` when
 the two differ. Put code that calls `hash()` under `if __name__ == "__main__":`

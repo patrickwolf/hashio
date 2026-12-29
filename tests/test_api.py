@@ -1,7 +1,10 @@
 """Tests for the Hashio Python API."""
 
 import asyncio
+import gzip
+import multiprocessing
 import os
+import signal
 import threading
 import time
 from pathlib import Path
@@ -140,6 +143,35 @@ def test_unhashable_file_yields_error(tree: Path, hio: hashio.Hashio) -> None:
     bad = results[str(tree / "broken")]
     assert (bad.kind, bad.value) == ("error", "") and bad.error
     assert sum(r.kind == "file" for r in results.values()) == 5
+
+
+@pytest.mark.parametrize("procs", [1, 4])
+def test_unreadable_files_yield_errors(tmp_path: Path, procs: int) -> None:
+    """Every file comes back, as a checksum or as an error."""
+    for index in range(300):
+        (tmp_path / "{}.txt".format(index)).write_bytes(b"x")
+    (tmp_path / "truncated.gz").write_bytes(gzip.compress(os.urandom(5000))[:2000])
+    (tmp_path / "corrupt.gz").write_bytes(b"not gzip")
+    results = list(hashio.Hashio(procs=procs, uncompress=True).hash(tmp_path))
+    errors = {os.path.basename(r.path): r.error for r in results if r.kind == "error"}
+    assert len(results) == 302
+    assert set(errors) == {"truncated.gz", "corrupt.gz"} and all(errors.values())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs sparse files and SIGKILL")
+def test_killed_worker_is_reported(tmp_path: Path) -> None:
+    with open(tmp_path / "big.bin", "wb") as f:
+        f.truncate(64 * 1024**3)
+    others = set(multiprocessing.active_children())
+
+    def kill():
+        for process in set(multiprocessing.active_children()) - others:
+            os.kill(process.pid, signal.SIGKILL)
+
+    timer = threading.Timer(1.5, kill)
+    timer.start()
+    with pytest.raises(RuntimeError, match="worker process died"):
+        list(hashio.Hashio(algo="md5", procs=1).hash(tmp_path))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs sparse files")
