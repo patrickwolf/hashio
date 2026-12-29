@@ -33,31 +33,18 @@ name or converts with `._asdict()`: `Result` (`path`, `value`, `algo`, `size`,
 `updated_at`), `Change` (`change`, `path`) and `Snapshot` (`id`, `name`,
 `path`, `created_at`).
 
-The two methods that can run for minutes, `hash` and `verify`, have async twins,
-`hash_async` and `verify_async`. Snapshots are taken by `hash_async` when
-`snapshot` is set:
+The two methods that can run for minutes, `hash` and `verify`, have async twins:
 
 ```python
 async for result in h.hash_async("shots/"):
     print(result.value, result.path)
 ```
 
-The other methods are usually short database calls. To keep an event loop free,
-run them in a thread with `asyncio.to_thread` (Python 3.9+). `query`, `diff` and
-`list_snapshots` are generators, so collect them with `list` inside the thread:
+The other methods are quick. From async code, run them in a thread:
 
 ```python
-import asyncio
-
 rows = await asyncio.to_thread(lambda: list(h.query("/shots/*")))
-changes = await asyncio.to_thread(lambda: list(h.diff("snap1", "snap2")))
-snaps = await asyncio.to_thread(lambda: list(h.list_snapshots()))
-await asyncio.to_thread(h.merge, "other.sql")
-await asyncio.to_thread(h.update_cache)
 ```
-
-On Python 3.8, use `await asyncio.get_running_loop().run_in_executor(None, call)`
-with the same function or lambda as `call`.
 
 | Setting | CLI flag | Default |
 |---|---|---|
