@@ -7,11 +7,10 @@ the CLI builds a Hashio from its arguments and prints what the methods yield.
 >>> async for result in h.hash_async("shots/"):
 ...     print(result.value, result.path)
 
-Only ``hash`` and ``verify`` have async twins, as they can run for minutes. Run
-the other methods in a thread, collecting generators with ``list`` there:
+Every method has an ``_async`` twin. ``hash_async`` and ``verify_async`` stream
+their results; the others are awaited and return a list, or None:
 
->>> rows = await asyncio.to_thread(lambda: list(h.query("/shots/*")))
->>> await asyncio.to_thread(h.merge, "other.sql")
+>>> rows = await h.query_async("/shots/*")
 
 Settings default to the environment (HASHIO_ALGO, HASHIO_USE_CACHE, HASHIO_DB,
 MAX_PROCS, ...) read by :mod:`hashio.config`. Call ``hash`` under
@@ -35,6 +34,26 @@ from hashio.encoder import (
 )
 from hashio.inputs import resolve_selection
 from hashio.worker import HashWorker, Result
+
+
+def _async(method):
+    """Run a short method in a thread: ``rows = await h.query_async(...)``.
+
+    A generator's items come back as a list, read in that one thread because
+    SQLite connections cannot move between threads.
+    """
+
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        import asyncio  # deferred: the CLI never needs it
+
+        def call():
+            result = method(self, *args, **kwargs)
+            return None if result is None else list(result)
+
+        return await asyncio.get_running_loop().run_in_executor(None, call)
+
+    return wrapper
 
 
 def _async_gen(method):
@@ -304,6 +323,10 @@ class Hashio:
         """Apply cache schema updates and indexes (``--update-cache``)."""
         Cache(self.db).close()  # Cache() runs the schema update on open
 
-    # only the methods that can run for minutes; see the module docstring for the others
     hash_async = _async_gen(hash)
     verify_async = _async_gen(verify)
+    query_async = _async(query)
+    list_snapshots_async = _async(list_snapshots)
+    diff_async = _async(diff)
+    merge_async = _async(merge)
+    update_cache_async = _async(update_cache)

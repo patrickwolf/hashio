@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import sys
 import threading
 import time
 from pathlib import Path
@@ -189,19 +188,22 @@ def test_async(tree: Path, hio: hashio.Hashio) -> None:
     assert len(found) == 2 and found == list(hio.verify(hio.outfile))
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="needs asyncio.to_thread")
-def test_documented_thread_calls(tree: Path, hio, tmp_path_factory) -> None:
-    """The documented way to run the methods that have no async twin."""
+def test_async_short_methods(tree: Path, hio, tmp_path_factory) -> None:
     hio.snapshot = "one"
     list(hio.hash(tree))
     other = hashio.Hashio(db=str(tmp_path_factory.mktemp("db2") / "other.sql"))
 
     async def collect():
-        await asyncio.to_thread(other.update_cache)
-        await asyncio.to_thread(other.merge, hio.db)
-        await asyncio.to_thread(lambda: list(hio.diff("one", "one")))
-        rows = await asyncio.to_thread(lambda: list(other.query(str(tree) + "/*")))
-        return rows, await asyncio.to_thread(lambda: list(hio.list_snapshots()))
+        assert await other.update_cache_async() is None
+        assert await other.merge_async(hio.db) is None
+        assert await hio.diff_async("one", "one") == list(hio.diff("one", "one"))
+        with pytest.raises(FileNotFoundError):
+            await other.merge_async(str(tree / "missing.sql"))
+        return (
+            await other.query_async(str(tree) + "/*"),
+            await hio.list_snapshots_async(),
+        )
 
     rows, snaps = asyncio.run(collect())
-    assert len(rows) >= 4 and [s.name for s in snaps] == ["one"]
+    assert rows == list(other.query(str(tree) + "/*")) and len(rows) >= 4
+    assert [s.name for s in snaps] == ["one"]
