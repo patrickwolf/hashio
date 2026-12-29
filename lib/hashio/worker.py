@@ -37,6 +37,7 @@ import ctypes
 import multiprocessing
 import os
 import queue
+import signal
 import time
 import uuid
 from multiprocessing import Event, Lock, Pool, Queue, Value
@@ -44,7 +45,7 @@ from typing import Iterable, Mapping, NamedTuple, Optional, Union
 
 from hashio import config, utils
 from hashio.cache import Cache
-from hashio.encoder import checksum_file
+from hashio.encoder import Cancelled, checksum_file
 from hashio.logger import logger
 from hashio.utils import (
     get_metadata,
@@ -128,6 +129,8 @@ class HashWorker:
     >>> w.run()
     """
 
+    stopping = False  # set by stop(), which then finalizes instead of run()
+
     def __init__(
         self,
         path: str = os.getcwd(),
@@ -146,6 +149,7 @@ class HashWorker:
         console_roots: Optional[Mapping[str, str]] = None,
         result_queue=None,
         db: str = config.DEFAULT_DB_PATH,
+        done=None,
     ) -> None:
         """Initializes a HashWorker instance.
 
@@ -166,6 +170,7 @@ class HashWorker:
         :param result_queue: optional multiprocessing queue receiving lists
             of :class:`Result`, one per hashed file
         :param db: cache database path
+        :param done: optional multiprocessing event; setting it cancels the scan
         """
         self.path = path
         self.paths = list(paths) if paths is not None else [path]
@@ -197,6 +202,7 @@ class HashWorker:
         self.start_time = 0.0
         self.total_time = 0.0
         self.pending = 0
+        self.found = Value("q", -1)  # files queued; -1 until the walk is complete
         self.verbose = verbose
         self.progress = Value("i", 0)  # shared files counter
         self.bytes_hashed = Value(ctypes.c_ulonglong, 0)  # shared bytes counter
@@ -215,7 +221,7 @@ class HashWorker:
         # Workers must not time out before run() submits the initial scan.
         self.started = Event()
         # created before the pool so worker processes share it
-        self.done = Event()
+        self.done = done or Event()
         self.pool = Pool(self.procs, HashWorker.main, (self,))
 
     def __str__(self):
@@ -272,6 +278,7 @@ class HashWorker:
                     continue
                 seen.add(key)
                 self.add_hash_to_queue(filename)
+        self.found.value = len(seen)
 
     def console_path(self, path: str) -> str:
         """Format a checksum path independently of manifest path normalization.
@@ -322,10 +329,6 @@ class HashWorker:
             path, start=self.start, uncompress=self.uncompress
         )
 
-        # skip if the normalized path is the same as the outfile
-        if normalized_path == self.outfile:
-            return
-
         # update the current file in shared memory
         self.update_current_file(path)
 
@@ -353,14 +356,16 @@ class HashWorker:
                     buffer_size=self.buffer_size,
                     uncompress=do_uncompress,
                     with_size=True,
+                    done=self.done,
                 )
                 metadata[self.algo] = value
                 metadata = update_output_metadata(
                     metadata, path, size, uncompress=do_uncompress
                 )
-            except OSError as e:
-                logger.debug(str(e))
+            except Cancelled:
                 return
+            except EOFError as e:  # truncated gzip; main() would quit on it
+                raise OSError(str(e)) from e
 
         # print the result if verbose mode is enabled
         if (
@@ -528,8 +533,8 @@ class HashWorker:
 
     def finish(self):
         """Finalize worker resources."""
-        # the pool has exited; a process interrupted mid-acquire may still own
-        # the old lock, which would block this final merge forever
+        # the pool has exited; a terminated process may still own the old lock,
+        # which would block this final merge forever
         self.lock = Lock()
         try:
             self.merge()
@@ -552,12 +557,17 @@ class HashWorker:
         try:
             self.pool.close()
             self.pool.join()
+        except KeyboardInterrupt:
+            self.stop()  # workers ignore Ctrl-C, so end them here
+            raise
         finally:
-            self.done.set()
-            self.finish()
+            if not self.stopping:
+                self.done.set()
+                self.finish()
 
     def stop(self):
         """Stops the worker and cleans up resources."""
+        self.stopping = True
         self.done.set()
         if self.pool:
             self.pool.terminate()
@@ -593,6 +603,10 @@ class HashWorker:
     @staticmethod
     def main(worker):
         """Worker function that walks folders and adds data to the queue."""
+        # Ctrl-C reaches the whole process group. Interrupting a worker inside a
+        # shared lock leaves it held and hangs the rest, so only the parent
+        # handles it, through ``done`` or stop().
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         worker.started.wait()
         try:
             while True:
@@ -628,8 +642,9 @@ class HashWorker:
                     worker.queue.cancel_join_thread()
                     break  # clean exit
                 except Exception as err:
-                    logger.error(err)
-                    if isinstance(data, dict) and data.get("task") == "hash":
+                    path = data.get("path") if isinstance(data, dict) else None
+                    logger.error("%s: %s", path, err)
+                    if path and data.get("task") == "hash":
                         worker.emit(data["path"], "", 0, False, "error", str(err))
         finally:
             if not worker.done.is_set():  # a cancelled caller reads no more

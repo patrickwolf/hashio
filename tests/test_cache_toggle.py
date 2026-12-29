@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import queue
 import sys
+from types import SimpleNamespace
 
 
 def reload_hashio_modules():
@@ -61,6 +62,7 @@ def test_main_disables_cache_by_default(monkeypatch, tmp_path):
             captured.append(kwargs["use_cache"])
             self.path = kwargs["path"]
             self.total_time = 0
+            self.found = SimpleNamespace(value=0)
 
         def run(self):
             return None
@@ -93,6 +95,7 @@ def test_main_enables_cache_for_snapshot(monkeypatch, tmp_path):
             captured.append(kwargs["use_cache"])
             self.path = kwargs["path"]
             self.total_time = 0
+            self.found = SimpleNamespace(value=0)
 
         def run(self):
             return None
@@ -175,6 +178,7 @@ def test_cli_hashing_without_cache_does_not_require_sqlite(monkeypatch, tmp_path
             captured.append(kwargs["use_cache"])
             self.path = kwargs["path"]
             self.total_time = 0
+            self.found = SimpleNamespace(value=0)
 
         def run(self):
             return None

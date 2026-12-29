@@ -7,6 +7,11 @@ the CLI builds a Hashio from its arguments and prints what the methods yield.
 >>> async for result in h.hash_async("shots/"):
 ...     print(result.value, result.path)
 
+Every method has an ``_async`` twin. ``hash_async`` and ``verify_async`` stream
+their results; the others are awaited and return a list, or None:
+
+>>> rows = await h.query_async("/shots/*")
+
 Settings default to the environment (HASHIO_ALGO, HASHIO_USE_CACHE, HASHIO_DB,
 MAX_PROCS, ...) read by :mod:`hashio.config`. Call ``hash`` under
 ``if __name__ == "__main__":`` in scripts: it starts worker processes.
@@ -32,13 +37,20 @@ from hashio.worker import HashWorker, Result
 
 
 def _async(method):
-    """Run a blocking method in a thread: ``await h.merge_async(...)``."""
+    """Run a short method in a thread: ``rows = await h.query_async(...)``.
+
+    A generator's items come back as a list, read in that one thread because
+    SQLite connections cannot move between threads.
+    """
 
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
         import asyncio  # deferred: the CLI never needs it
 
-        call = functools.partial(method, self, *args, **kwargs)
+        def call():
+            result = method(self, *args, **kwargs)
+            return None if result is None else list(result)
+
         return await asyncio.get_running_loop().run_in_executor(None, call)
 
     return wrapper
@@ -52,42 +64,27 @@ def _async_gen(method):
         import asyncio  # deferred: the CLI never needs it
 
         run = asyncio.get_running_loop().run_in_executor
-        it = await run(None, functools.partial(method, self, *args, **kwargs))
-        done = object()
+        done = multiprocessing.Event()  # set to stop the method mid-step
+        call = functools.partial(method, self, *args, _done=done, **kwargs)
+        it = await run(None, call)
+        end = object()
         step = None
         try:
             while True:
-                step = run(None, next, it, done)
-                # shielded so a cancel leaves the step itself running
+                step = run(None, next, it, end)
+                # shielded: a running step cannot be cancelled, only told to stop
                 item = await asyncio.shield(step)
-                if item is done:
+                if item is end:
                     return
                 yield item
         finally:
+            done.set()
             if step is not None and not step.done():
-                # cancelled mid-step: the generator is still running in its
-                # thread and cannot be closed until that step returns
+                # cancelled mid-step: the generator cannot be closed until its
+                # step returns; what that step returns or raises is discarded
                 await asyncio.wait([step])
+                step.exception()
             await run(None, it.close)
-
-    return wrapper
-
-
-def _async_list(method):
-    """Async twin of a short generator method: ``async for x in h.query_async()``.
-
-    The method runs to completion in one thread, because SQLite connections
-    cannot move between the threads an executor would spread its steps over.
-    """
-
-    @functools.wraps(method)
-    async def wrapper(self, *args, **kwargs):
-        import asyncio  # deferred: the CLI never needs it
-
-        call = functools.partial(method, self, *args, **kwargs)
-        run = asyncio.get_running_loop().run_in_executor
-        for item in await run(None, lambda: list(call())):
-            yield item
 
     return wrapper
 
@@ -159,7 +156,7 @@ class Hashio:
     force: bool = False
     uncompress: bool = False
 
-    def hash(self, *paths) -> Iterator[Result]:
+    def hash(self, *paths, _done=None) -> Iterator[Result]:
         """Hash files, folders, wildcards, or pyseq sequences (``hashio PATH``).
 
         Yields one ``Result`` per file as it finishes, then one result with
@@ -168,6 +165,8 @@ class Hashio:
         an empty ``value`` and the reason in ``error``.
         Writes ``outfile``, the cache and ``snapshot`` when those are set.
 
+        :raises RuntimeError: at the end, if a worker process died and files
+            are missing from the results
         :raises ValueError: when called, on missing inputs or an unknown
             algorithm; while iterating, on a sequence whose frames could not
             all be hashed
@@ -179,9 +178,9 @@ class Hashio:
             raise ValueError(
                 "Sequence aggregates require a checksum algorithm, not null"
             )
-        return self._hash(selection)
+        return self._hash(selection, _done)
 
-    def _hash(self, selection) -> Iterator[Result]:
+    def _hash(self, selection, done) -> Iterator[Result]:
         """Run the scan for ``hash``, which validates before returning this."""
         frames = {f for group in selection.sequences.values() for f in group}
         frame_hashes = {}
@@ -201,6 +200,7 @@ class Hashio:
             uncompress=self.uncompress,
             use_cache=self.use_cache or bool(self.snapshot),
             db=self.db,
+            done=done,
         )
         failure = []
 
@@ -214,9 +214,11 @@ class Hashio:
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
+        received = 0
         batch = ()
         try:
             while batch is not None:
+                received += len(batch)
                 for result in batch:
                     if result.kind == "file" and result.path in frames:
                         frame_hashes[result.path] = result
@@ -233,6 +235,10 @@ class Hashio:
             results.close()  # ends this process's feeder thread for the queue
         if failure:
             raise failure[0]
+        if received != worker.found.value:
+            raise RuntimeError(
+                "A worker process died before finishing; results are incomplete"
+            )
 
         aggregates = []
         for reference, group in selection.sequences.items():
@@ -252,7 +258,9 @@ class Hashio:
             )
         yield from aggregates
 
-    def verify(self, manifest: str, other: Optional[str] = None) -> Iterator[Mismatch]:
+    def verify(
+        self, manifest: str, other: Optional[str] = None, _done=None
+    ) -> Iterator[Mismatch]:
         """Check a manifest against disk, or two manifests (``--verify``).
 
         Manifest paths are resolved against ``start``, or the manifest's
@@ -264,7 +272,11 @@ class Hashio:
         """
         if other is None:
             found = verify_checksums(
-                manifest, start=self.start, uncompress=self.uncompress, missing=True
+                manifest,
+                start=self.start,
+                uncompress=self.uncompress,
+                missing=True,
+                done=_done,
             )
         else:
             found = verify_caches(manifest, other)
@@ -320,9 +332,9 @@ class Hashio:
         Cache(self.db).close()  # Cache() runs the schema update on open
 
     hash_async = _async_gen(hash)
-    verify_async = _async_list(verify)
-    query_async = _async_list(query)
-    list_snapshots_async = _async_list(list_snapshots)
-    diff_async = _async_list(diff)
+    verify_async = _async_gen(verify)
+    query_async = _async(query)
+    list_snapshots_async = _async(list_snapshots)
+    diff_async = _async(diff)
     merge_async = _async(merge)
     update_cache_async = _async(update_cache)

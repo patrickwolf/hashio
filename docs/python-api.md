@@ -33,13 +33,13 @@ name or converts with `._asdict()`: `Result` (`path`, `value`, `algo`, `size`,
 `updated_at`), `Change` (`change`, `path`) and `Snapshot` (`id`, `name`,
 `path`, `created_at`).
 
-Each method has an async twin: `hash_async`, `verify_async`, `query_async`,
-`diff_async`, `list_snapshots_async` (async generators) and `merge_async`,
-`update_cache_async` (coroutines):
+Every method has an async twin. `hash_async` and `verify_async` stream results;
+the others are awaited, and return a list if they have results:
 
 ```python
 async for result in h.hash_async("shots/"):
     print(result.value, result.path)
+rows = await h.query_async("/shots/*")
 ```
 
 | Setting | CLI flag | Default |
@@ -54,8 +54,10 @@ async for result in h.hash_async("shots/"):
 | `force` | `-f` | False |
 | `uncompress` | `--uncompress` | False |
 
-Breaking out of a `hash()` loop, or cancelling a task iterating `hash_async()`,
-cancels the scan cleanly. Bad inputs raise `ValueError` when `hash()` is called.
+Breaking out of a `hash()` loop, or cancelling a task iterating `hash_async()`
+or `verify_async()`, stops the work cleanly, even part way through a large file. Bad inputs raise `ValueError` when `hash()` is called.
+If a worker process dies, `hash()` raises `RuntimeError` at the end instead of
+returning incomplete results.
 Manifest paths are written relative to `start` (default: the current folder) and
 verified against `start` (default: the manifest's folder), so set `start` when
 the two differ. Put code that calls `hash()` under `if __name__ == "__main__":`

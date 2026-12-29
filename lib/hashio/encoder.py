@@ -321,12 +321,17 @@ def checksum_data(data: bytes, encoder: Encoder, buffer_size: int = config.BUF_S
     return value
 
 
+class Cancelled(Exception):
+    """Raised when a checksum is stopped part way through a file."""
+
+
 def checksum_file(
     path: str,
     encoder: Encoder,
     buffer_size: int = config.BUF_SIZE,
     uncompress: bool = False,
     with_size: bool = False,
+    done=None,
 ) -> Union[str, Tuple[str, int]]:
     """Creates a checksum for a given filepath and encoder. Note: resets
     encoder, existing data will be lost.
@@ -338,12 +343,16 @@ def checksum_file(
     :param buffer_size: size of each read chunk in bytes
     :param uncompress: if True, hash decompressed contents for supported files
     :param with_size: if True, also return the total bytes hashed
+    :param done: optional event; once set, reading stops
+    :raises Cancelled: if ``done`` is set before the file is read
     :return: checksum hex digest, or ``(checksum, size)`` when ``with_size`` is True
     """
     encoder.reset()
     size = 0
     reader = read_file_uncompressed if uncompress and is_gzip_path(path) else read_file
     for data in reader(path, buffer_size=buffer_size):
+        if done is not None and done.is_set():
+            raise Cancelled(path)
         size += len(data)
         encoder.update(data)
     value = encoder.hexdigest()
@@ -391,6 +400,7 @@ def checksum_path(
     filetype: str = "a",
     use_cache: bool = True,
     uncompress: bool = False,
+    done=None,
 ):
     """Returns a checksum of for a given path, encoder and filetype.
 
@@ -400,6 +410,7 @@ def checksum_path(
     :param encoder: subclass of Encoder
     :param filetype: one of f (file), d (dir), or a (all)
     :param use_cache: cache results to filesystem
+    :param done: optional event that stops reading a file, see checksum_file
     :return: hexdigest of the checksum
     """
     if use_cache and not uncompress:
@@ -407,7 +418,7 @@ def checksum_path(
         if cached_value:
             return cached_value
     if os.path.isfile(path) and filetype in ("a", "f"):
-        return checksum_file(path, encoder, uncompress=uncompress)
+        return checksum_file(path, encoder, uncompress=uncompress, done=done)
     elif os.path.isdir(path) and filetype in ("a", "d"):
         return checksum_folder(path, encoder)
 
@@ -649,7 +660,11 @@ def dedupe_caches(target: str, source: str, algo: str = config.DEFAULT_ALGO):
 
 
 def verify_checksums(
-    path: str, start: str = None, uncompress: bool = False, missing: bool = False
+    path: str,
+    start: str = None,
+    uncompress: bool = False,
+    missing: bool = False,
+    done=None,
 ):
     """Generator that yields a data tuple for hash misses in a previously
     generated output file. Compares mtimes in the output file with the
@@ -657,6 +672,7 @@ def verify_checksums(
 
     :param path: path to hash file
     :param missing: also yield (algo, None, filepath) for missing files
+    :param done: optional event; once set, verification stops
     :yields: tuple of (algo, hash value, filepath)
     """
     from hashio.exporter import get_exporter_class
@@ -674,6 +690,8 @@ def verify_checksums(
         root = start
 
     for filename, metadata in data.items():
+        if done is not None and done.is_set():
+            return
         filepath = os.path.join(root, filename)
         hash_path = filepath
 
@@ -702,7 +720,9 @@ def verify_checksums(
             old_value = metadata.get(algo)
             encoder = ENCODER_MAP.get(algo)()
             do_uncompress = uncompress and is_gzip_path(hash_path)
-            new_value = checksum_path(hash_path, encoder, uncompress=do_uncompress)
+            new_value = checksum_path(
+                hash_path, encoder, uncompress=do_uncompress, done=done
+            )
 
             # hash values don't match, file must have changed
             if (new_value and old_value) and (new_value != old_value):

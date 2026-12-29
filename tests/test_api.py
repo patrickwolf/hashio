@@ -1,14 +1,17 @@
 """Tests for the Hashio Python API."""
 
 import asyncio
+import gzip
+import multiprocessing
 import os
+import signal
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
 import hashio
-from hashio import api
 from hashio.encoder import XXH64Encoder, checksum_file, composite_hash
 
 
@@ -142,60 +145,97 @@ def test_unhashable_file_yields_error(tree: Path, hio: hashio.Hashio) -> None:
     assert sum(r.kind == "file" for r in results.values()) == 5
 
 
-def test_async_cancel() -> None:
-    """Cancelling while a step is still running in its thread closes cleanly."""
-    release, closed = threading.Event(), threading.Event()
+@pytest.mark.parametrize("procs", [1, 4])
+def test_unreadable_files_yield_errors(tmp_path: Path, procs: int) -> None:
+    """Every file comes back, as a checksum or as an error."""
+    for index in range(300):
+        (tmp_path / "{}.txt".format(index)).write_bytes(b"x")
+    (tmp_path / "truncated.gz").write_bytes(gzip.compress(os.urandom(5000))[:2000])
+    (tmp_path / "corrupt.gz").write_bytes(b"not gzip")
+    results = list(hashio.Hashio(procs=procs, uncompress=True).hash(tmp_path))
+    errors = {os.path.basename(r.path): r.error for r in results if r.kind == "error"}
+    assert len(results) == 302
+    assert set(errors) == {"truncated.gz", "corrupt.gz"} and all(errors.values())
 
-    class Slow:
-        def steps(self):
-            try:
-                yield 1
-                release.wait(10)  # still running when the task is cancelled
-                yield 2
-            finally:
-                closed.set()
 
-        steps_async = api._async_gen(steps)
+@pytest.mark.skipif(os.name == "nt", reason="needs sparse files and SIGKILL")
+def test_killed_worker_is_reported(tmp_path: Path) -> None:
+    with open(tmp_path / "big.bin", "wb") as f:
+        f.truncate(64 * 1024**3)
+    others = set(multiprocessing.active_children())
+
+    def kill():
+        for process in set(multiprocessing.active_children()) - others:
+            os.kill(process.pid, signal.SIGKILL)
+
+    timer = threading.Timer(1.5, kill)
+    timer.start()
+    with pytest.raises(RuntimeError, match="worker process died"):
+        list(hashio.Hashio(algo="md5", procs=1).hash(tmp_path))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs sparse files")
+@pytest.mark.parametrize("method", ["hash_async", "verify_async"])
+def test_async_cancel_inside_a_file(tmp_path: Path, method) -> None:
+    """Cancelling stops the read of a large file and raises CancelledError."""
+    big = tmp_path / "big.bin"
+    with open(big, "wb") as f:
+        f.truncate(64 * 1024**3)  # sparse: minutes to read, no disk used
+    manifest = tmp_path / "hash.json"
+    manifest.write_text('{"big.bin": {"name": "big.bin", "mtime": 1, "md5": "0"}}')
+    hio = hashio.Hashio(algo="md5", procs=2)
+    target = big if method == "hash_async" else str(manifest)
 
     async def run():
-        first = asyncio.Event()
-
         async def consume():
-            async for _ in Slow().steps_async():
-                first.set()
+            async for _ in getattr(hio, method)(target):
+                pass
 
         task = asyncio.ensure_future(consume())
-        await first.wait()
-        await asyncio.sleep(0.05)  # let the second step start
+        await asyncio.sleep(1)  # let the read start
+        assert not task.done()
+        start = time.monotonic()
         task.cancel()
-        threading.Timer(0.1, release.set).start()
         with pytest.raises(asyncio.CancelledError):
             await task
+        return time.monotonic() - start
 
-    asyncio.run(run())
-    assert closed.is_set()
+    assert asyncio.run(run()) < 10
 
 
 def test_async(tree: Path, hio: hashio.Hashio) -> None:
+    hio.outfile = str(tree / "hash.json")
+    hio.start = str(tree)
+
     async def collect():
-        await hio.update_cache_async()
-        return {r.path: r.value async for r in hio.hash_async(tree)}
+        hashed = {r.path: r.value async for r in hio.hash_async(tree)}
+        (tree / "a.txt").write_bytes(b"changed")
+        (tree / "sub" / "b.txt").unlink()
+        return hashed, [m async for m in hio.verify_async(hio.outfile)]
 
-    assert asyncio.run(collect()) == {r.path: r.value for r in hio.hash(tree)}
+    hashed, found = asyncio.run(collect())
+    assert len(hashed) == 5 and hashed[str(tree / "shot.0001.png")] == xxh(
+        tree / "shot.0001.png"
+    )
+    assert len(found) == 2 and found == list(hio.verify(hio.outfile))
 
 
-def test_async_cache_methods_survive_thread_hops(tree: Path, hio) -> None:
+def test_async_short_methods(tree: Path, hio, tmp_path_factory) -> None:
     hio.snapshot = "one"
     list(hio.hash(tree))
+    other = hashio.Hashio(db=str(tmp_path_factory.mktemp("db2") / "other.sql"))
 
     async def collect():
-        rows = []
-        async for row in hio.query_async(str(tree) + "/*"):
-            rows.append(row)
-            # occupy pool threads so a per-step executor call would hop threads
-            loop = asyncio.get_running_loop()
-            await asyncio.gather(*[loop.run_in_executor(None, int) for _ in range(8)])
-        return rows, [s.name async for s in hio.list_snapshots_async()]
+        assert await other.update_cache_async() is None
+        assert await other.merge_async(hio.db) is None
+        assert await hio.diff_async("one", "one") == list(hio.diff("one", "one"))
+        with pytest.raises(FileNotFoundError):
+            await other.merge_async(str(tree / "missing.sql"))
+        return (
+            await other.query_async(str(tree) + "/*"),
+            await hio.list_snapshots_async(),
+        )
 
-    rows, names = asyncio.run(collect())
-    assert len(rows) >= 4 and names == ["one"]
+    rows, snaps = asyncio.run(collect())
+    assert rows == list(other.query(str(tree) + "/*")) and len(rows) >= 4
+    assert [s.name for s in snaps] == ["one"]
