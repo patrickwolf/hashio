@@ -187,6 +187,8 @@ class HashWorker:
         self.start = start or os.getcwd()
         self.exporter = get_exporter(outfile)
         self.queue = Queue()  # task queue
+        # Workers must not time out before run() submits the initial scan.
+        self.started = Event()
         self.pool = Pool(self.procs, HashWorker.main, (self,))
         self.done = Event()
 
@@ -498,14 +500,13 @@ class HashWorker:
     def run(self):
         """Runs the worker."""
         self.start_time = time.time()
-        # queue work first: idle pool workers exit after WAIT_TIME
-        self.add_to_queue({"task": "search_paths", "paths": self.paths})
         if self.snapshot and self.use_cache:
-            # replace the named snapshot once; snapshot runs only merge into
-            # the main cache in finish(), so this still lands before any links
+            # replace the named snapshot once, before any worker can link to it
             main_cache = Cache()
             main_cache.replace_snapshot(self.snapshot, self.path)
             main_cache.close()
+        self.add_to_queue({"task": "search_paths", "paths": self.paths})
+        self.started.set()
 
         try:
             self.pool.close()
@@ -551,6 +552,7 @@ class HashWorker:
     @staticmethod
     def main(worker):
         """Worker function that walks folders and adds data to the queue."""
+        worker.started.wait()
         while True:
             try:
                 data = worker.queue.get(True, timeout=WAIT_TIME)

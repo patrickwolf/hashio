@@ -50,6 +50,9 @@ hashio 'frames/shot.%08d.png' -v
 hashio 'frames/shot.%08d.png 1001-1010' -o hashes.json --start frames
 ```
 
+Sequence aggregate output includes the selected frame range, even when the input
+omits it. Gaps are preserved, for example `frames/shot.%08d.png [1-3, 5]`.
+
 You can also run it directly with `uvx`:
 
 ```bash
@@ -66,3 +69,5 @@ Detailed documentation now lives under [docs/](docs/):
 - [Configuration](docs/configuration.md)
 - [Cache and Snapshots](docs/cache-and-snapshots.md)
 - [Python API](docs/python-api.md)
+
+For performance comparisons and PR checks, see [Benchmarks](docs/benchmarks.md).

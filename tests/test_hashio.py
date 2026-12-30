@@ -672,6 +672,7 @@ class TestShutdown(unittest.TestCase):
         worker.snapshot = None
         worker.use_cache = False
         worker.done = threading.Event()
+        worker.started = threading.Event()
         worker.paths = [worker.path]
         worker.add_to_queue = lambda data: None
 
